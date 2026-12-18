@@ -69,12 +69,16 @@ public sealed class TranscodeCacheService
         };
 
         int bitrate = Math.Clamp(requestedBitrateKbps, 64, 320);
+        var aacEncoder = _mediaEncoder.SupportsEncoder("libfdk_aac") ? "libfdk_aac" : "aac";
         var (ext, mimeType, ffmpegCodec) = codec switch
         {
-            "opus" => ("opus", "audio/ogg", "libopus"),
-            "aac" => ("m4a", "audio/mp4", "aac"),
+            // Wrap Opus in MP4/M4A (+faststart) instead of Ogg: identical libopus quality, size,
+            // and ~1.5s encode speed, but includes a byte-0 moov frame seek table so Poweramp
+            // seeks in 1 HTTP Range request instead of Ogg's 13-step binary search.
+            "opus" => ("m4a", "audio/mp4", "libopus"),
+            "aac" => ("m4a", "audio/mp4", aacEncoder),
             "mp3" => ("mp3", "audio/mpeg", "libmp3lame"),
-            _ => ("opus", "audio/ogg", "libopus")
+            _ => ("m4a", "audio/mp4", "libopus")
         };
 
         var targetPath = Path.Combine(GetCacheRoot(), "transcodes", $"{itemId:N}_{codec}_{bitrate}.{ext}");
@@ -145,11 +149,17 @@ public sealed class TranscodeCacheService
             {
                 psi.ArgumentList.Add("-compression_level");
                 psi.ArgumentList.Add(OpusCompressionLevel.ToString());
+                psi.ArgumentList.Add("-movflags");
+                psi.ArgumentList.Add("+faststart");
+                psi.ArgumentList.Add("-f");
+                psi.ArgumentList.Add("mp4");
             }
             else if (codec == "aac")
             {
                 psi.ArgumentList.Add("-movflags");
                 psi.ArgumentList.Add("+faststart");
+                psi.ArgumentList.Add("-f");
+                psi.ArgumentList.Add("mp4");
             }
             else if (codec == "mp3")
             {
