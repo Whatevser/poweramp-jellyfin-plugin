@@ -13,6 +13,16 @@ on:
       - 'android-app/**'
       - '.github/workflows/build-android.yml'
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional release tag (e.g. v1.1). Leave blank for build-YYYYMMDD-HHMMSS.'
+        required: false
+        default: ''
+      publish_release:
+        description: 'Publish GitHub Release (set false when staging APKs for a coordinated release)'
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -54,14 +64,31 @@ jobs:
 
       - name: Compute Android Version
         id: version
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
         run: |
           # Offset by 100; Gradle applies ABI suffix (*10 + 1 for armeabi-v7a, *10 + 2 for arm64-v8a)
           VERSION_CODE=$((100 + GITHUB_RUN_NUMBER))
-          if [[ "${GITHUB_REF_NAME}" == v* ]]; then
-            VERSION_NAME="${GITHUB_REF_NAME#v}"
+          if [ -n "$INPUT_TAG" ]; then
+            RELEASE_TAG="$INPUT_TAG"
+            RAW="${INPUT_TAG#v}"
+            DOT_COUNT=$(awk -F'.' '{print NF-1}' <<< "$RAW")
+            if [ "$DOT_COUNT" -eq 1 ]; then
+              VERSION_NAME="${RAW}.0"
+            else
+              VERSION_NAME="${RAW}"
+            fi
+          elif [[ "${GITHUB_REF_NAME}" == v* ]]; then
             RELEASE_TAG="${GITHUB_REF_NAME}"
+            RAW="${GITHUB_REF_NAME#v}"
+            DOT_COUNT=$(awk -F'.' '{print NF-1}' <<< "$RAW")
+            if [ "$DOT_COUNT" -eq 1 ]; then
+              VERSION_NAME="${RAW}.0"
+            else
+              VERSION_NAME="${RAW}"
+            fi
           else
-            VERSION_NAME="1.0.${VERSION_CODE}"
+            VERSION_NAME="1.1.${VERSION_CODE}"
             RELEASE_TAG="build-$(date -u +%Y%m%d-%H%M%S)"
           fi
           echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
@@ -99,7 +126,7 @@ jobs:
           path: android-app/app/build/outputs/apk/release/app-*-release.apk
 
       - name: Stage Combined Release Assets (Split ARM APKs + Latest Plugin)
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.publish_release)
         id: stage
         env:
           GH_TOKEN: ${{ github.token }}
@@ -139,7 +166,7 @@ jobs:
           echo "plugin_note=${PLUGIN_NOTE}" >> "$GITHUB_OUTPUT"
 
       - name: Publish Combined GitHub Release
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.publish_release)
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.version.outputs.release_tag }}

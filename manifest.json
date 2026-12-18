@@ -2,35 +2,10 @@
   {
     "guid": "d8f62a4b-9c31-4e72-b1a8-5e2c9f01a742",
     "name": "Powerfin Bridge",
-    "description": "High-speed delta sync, Poweramp waveform extraction, and byte-range cached audio streaming for the Powerfin Android Track Provider add-on.",
+    "description": "High-speed delta sync and deterministic byte-range cached audio transcoding for the Powerfin Android Track Provider add-on.",
     "overview": "Companion Jellyfin 12.x plugin for Poweramp Track Provider integration.",
     "owner": "powerfin",
     "category": "General",
-    "versions": [
-      {
-        "version": "1.0.6.0",
-        "changelog": "fix(plugin): filter parentId via AncestorIds for CollectionFolder libraries",
-        "targetAbi": "12.4.0.0",
-        "sourceUrl": "https://github.com/Whatevser/poweramp-jellyfin-plugin/releases/download/build-20261218-101654/Jellyfin.Plugin.Powerfin_1.0.6.0.zip",
-        "checksum": "fc0e79939c0331af67633317cc2e074b",
-        "timestamp": "2026-12-18T10:17:15Z"
-      },
-      {
-        "version": "1.0.5.0",
-        "changelog": "feat(plugin): support optional parentId library filter and DateLastSaved delta sync",
-        "targetAbi": "12.4.0.0",
-        "sourceUrl": "https://github.com/Whatevser/poweramp-jellyfin-plugin/releases/download/build-20261218-101037/Jellyfin.Plugin.Powerfin_1.0.5.0.zip",
-        "checksum": "3cdd5a0cc7b1e0a3138f0551384e8f6c",
-        "timestamp": "2026-12-18T10:11:38Z"
-      },
-      {
-        "version": "1.0.4.0",
-        "changelog": "Automated plugin build 1.0.4.0",
-        "targetAbi": "12.4.0.0",
-        "sourceUrl": "https://github.com/Whatevser/poweramp-jellyfin-plugin/releases/download/build-20261218-094253/Jellyfin.Plugin.Powerfin_1.0.4.0.zip",
-        "checksum": "bcfc02d2104cd9bcd34b9c757bc830a2",
-        "timestamp": "2026-12-18T09:43:17Z"
-      }
-    ]
+    "versions": []
   }
 ]

@@ -12,7 +12,7 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
 {
     public void RegisterServices(IServiceCollection serviceCollection, IServerApplicationHost applicationHost)
     {
-        serviceCollection.AddSingleton<WaveformAndTranscodeService>();
+        serviceCollection.AddSingleton<TranscodeCacheService>();
         serviceCollection.AddSingleton<PowerfinIndexService>();
         serviceCollection.AddHostedService<PowerfinIndexHostedService>();
     }

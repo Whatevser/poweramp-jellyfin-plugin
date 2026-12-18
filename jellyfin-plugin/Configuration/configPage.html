@@ -13,19 +13,9 @@
                         <h2 class="sectionTitle">Powerfin Bridge Settings</h2>
                     </div>
                     <p class="fieldDescription">
-                        Enhances the Powerfin Android Track Provider add-on with sub-second delta sync,
-                        precomputed Poweramp waveforms, and deterministic byte-range cached streaming.
+                        Enhances the Powerfin Android Track Provider add-on with sub-second delta sync
+                        and deterministic server-cached Opus/AAC/MP3 transcoding with full HTTP byte-range seeking.
                     </p>
-
-                    <div class="checkboxContainer checkboxContainer-withDescription">
-                        <label class="emby-checkbox-label">
-                            <input id="EnableWaveformExtraction" type="checkbox" is="emby-checkbox" />
-                            <span>Enable Poweramp Waveform Extraction</span>
-                        </label>
-                        <div class="fieldDescription">
-                            Precomputes 100-bar amplitude seekbars so Poweramp renders waveforms before songs are cached locally.
-                        </div>
-                    </div>
 
                     <div class="checkboxContainer checkboxContainer-withDescription">
                         <label class="emby-checkbox-label">
@@ -83,7 +73,6 @@
             document.querySelector('#PowerfinConfigPage').addEventListener('pageshow', function () {
                 Dashboard.showLoadingMsg();
                 ApiClient.getPluginConfiguration(PowerfinConfig.pluginUniqueId).then(function (config) {
-                    document.querySelector('#EnableWaveformExtraction').checked = config.EnableWaveformExtraction;
                     document.querySelector('#EnableTranscodeCache').checked = config.EnableTranscodeCache;
                     document.querySelector('#DefaultTranscodeCodec').value = config.DefaultTranscodeCodec || 'opus';
                     document.querySelector('#DefaultTranscodeBitrateKbps').value = config.DefaultTranscodeBitrateKbps || 192;
@@ -98,7 +87,6 @@
                 e.preventDefault();
                 Dashboard.showLoadingMsg();
                 ApiClient.getPluginConfiguration(PowerfinConfig.pluginUniqueId).then(function (config) {
-                    config.EnableWaveformExtraction = document.querySelector('#EnableWaveformExtraction').checked;
                     config.EnableTranscodeCache = document.querySelector('#EnableTranscodeCache').checked;
                     config.DefaultTranscodeCodec = document.querySelector('#DefaultTranscodeCodec').value;
                     config.DefaultTranscodeBitrateKbps = parseInt(document.querySelector('#DefaultTranscodeBitrateKbps').value, 10) || 192;

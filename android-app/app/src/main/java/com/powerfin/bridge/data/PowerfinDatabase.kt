@@ -57,7 +57,6 @@ class PowerfinDatabase private constructor(context: Context) :
                 play_count INTEGER NOT NULL DEFAULT 0,
                 has_cover INTEGER NOT NULL DEFAULT 0,
                 has_lyrics INTEGER NOT NULL DEFAULT 0,
-                waveform BLOB,
                 lyrics TEXT,
                 modified_ms INTEGER NOT NULL DEFAULT 0,
                 is_cached INTEGER NOT NULL DEFAULT 0,
@@ -76,7 +75,10 @@ class PowerfinDatabase private constructor(context: Context) :
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        // Schema version 1; new settings live in the key-value `settings` table via SettingsSchema.
+        if (oldVersion < 2) {
+            // Reclaim any legacy v1.0 waveform BLOBs cleanly without disturbing cached tracks or settings.
+            runCatching { db.execSQL("UPDATE tracks SET waveform = NULL") }
+        }
     }
 
     // --- Settings (driven exclusively by SettingsSchema.entries) ---
@@ -248,7 +250,6 @@ class PowerfinDatabase private constructor(context: Context) :
                 cv.put("play_count", t.playCount)
                 cv.put("has_cover", if (t.hasCover) 1 else 0)
                 cv.put("has_lyrics", if (t.hasLyrics) 1 else 0)
-                if (t.waveform != null) cv.put("waveform", t.waveform) else cv.putNull("waveform")
                 val lyricsVal = t.lyrics ?: prevLyrics
                 if (lyricsVal != null) cv.put("lyrics", lyricsVal) else cv.putNull("lyrics")
                 cv.put("modified_ms", t.modifiedMs)
@@ -286,28 +287,6 @@ class PowerfinDatabase private constructor(context: Context) :
         readableDatabase.rawQuery(sql, args).use { c ->
             return if (c.moveToFirst()) c.toTrackEntity() else null
         }
-    }
-
-    fun getDistinctArtistsWithLastModified(): List<Pair<String, Long>> {
-        val list = ArrayList<Pair<String, Long>>()
-        readableDatabase.rawQuery(
-            "SELECT album_artist, COALESCE(MAX(modified_ms), 0) FROM tracks GROUP BY album_artist ORDER BY album_artist COLLATE NOCASE ASC",
-            null
-        ).use { c ->
-            while (c.moveToNext()) list.add(c.getString(0) to c.getLong(1))
-        }
-        return list
-    }
-
-    fun getAlbumsForArtistWithLastModified(albumArtist: String): List<Triple<String, String, Long>> {
-        val list = ArrayList<Triple<String, String, Long>>()
-        readableDatabase.rawQuery(
-            "SELECT album_id, album, COALESCE(MAX(modified_ms), 0) FROM tracks WHERE album_artist = ? GROUP BY album_id ORDER BY year ASC, album COLLATE NOCASE ASC",
-            arrayOf(albumArtist)
-        ).use { c ->
-            while (c.moveToNext()) list.add(Triple(c.getString(0), c.getString(1), c.getLong(2)))
-        }
-        return list
     }
 
     fun getAllAlbumsWithLastModified(): List<AlbumSummary> {
@@ -403,30 +382,6 @@ class PowerfinDatabase private constructor(context: Context) :
 
     fun getCacheStateModifiedMs(): Long =
         getSetting(KEY_CACHE_STATE_MODIFIED_MS, "0").toLongOrNull() ?: 0L
-
-    fun getAlbumLastModifiedMs(albumId: String): Long {
-        readableDatabase.rawQuery(
-            "SELECT COALESCE(MAX(modified_ms), 0) FROM tracks WHERE album_id = ?",
-            arrayOf(albumId)
-        ).use { c ->
-            return if (c.moveToFirst()) c.getLong(0) else 0L
-        }
-    }
-
-    fun getArtistLastModifiedMs(albumArtist: String): Long {
-        readableDatabase.rawQuery(
-            "SELECT COALESCE(MAX(modified_ms), 0) FROM tracks WHERE album_artist = ?",
-            arrayOf(albumArtist)
-        ).use { c ->
-            return if (c.moveToFirst()) c.getLong(0) else 0L
-        }
-    }
-
-    fun bumpCacheStateModifiedMs(): Long {
-        val now = System.currentTimeMillis()
-        putSetting(KEY_CACHE_STATE_MODIFIED_MS, now.toString())
-        return now
-    }
 
     fun getUncachedTrackIds(limit: Int = 10_000): List<String> {
         val list = ArrayList<String>()
@@ -563,7 +518,6 @@ class PowerfinDatabase private constructor(context: Context) :
         playCount = getInt(getColumnIndexOrThrow("play_count")),
         hasCover = getInt(getColumnIndexOrThrow("has_cover")) == 1,
         hasLyrics = getInt(getColumnIndexOrThrow("has_lyrics")) == 1,
-        waveform = getBlob(getColumnIndexOrThrow("waveform")),
         lyrics = getString(getColumnIndexOrThrow("lyrics")),
         modifiedMs = getLong(getColumnIndexOrThrow("modified_ms")),
         isCached = getInt(getColumnIndexOrThrow("is_cached")) == 1,
@@ -574,7 +528,7 @@ class PowerfinDatabase private constructor(context: Context) :
 
     companion object {
         private const val DB_NAME = "powerfin_catalog.db"
-        private const val DB_VERSION = 1
+        private const val DB_VERSION = 2
         private const val KEY_CACHE_STATE_MODIFIED_MS = "runtime_cache_state_modified_ms"
 
         @Volatile

@@ -19,7 +19,6 @@ public sealed class PowerfinIndexService
     private readonly ILibraryManager _libraryManager;
     private readonly IUserManager _userManager;
     private readonly IUserDataManager _userDataManager;
-    private readonly WaveformAndTranscodeService _mediaService;
     private readonly ILogger<PowerfinIndexService> _logger;
 
     private readonly ConcurrentDictionary<Guid, DateTime> _deletedSince = new();
@@ -28,13 +27,11 @@ public sealed class PowerfinIndexService
         ILibraryManager libraryManager,
         IUserManager userManager,
         IUserDataManager userDataManager,
-        WaveformAndTranscodeService mediaService,
         ILogger<PowerfinIndexService> logger)
     {
         _libraryManager = libraryManager;
         _userManager = userManager;
         _userDataManager = userDataManager;
-        _mediaService = mediaService;
         _logger = logger;
     }
 
@@ -54,7 +51,7 @@ public sealed class PowerfinIndexService
         }
     }
 
-    public PowerfinSyncResponse BuildDeltaSync(Guid userId, DateTime? sinceUtc, Guid? parentId = null)
+    public PowerfinSyncResponse BuildDeltaSync(Guid userId, DateTime? sinceUtc)
     {
         var user = _userManager.GetUserById(userId);
         var query = new InternalItemsQuery(user)
@@ -62,11 +59,6 @@ public sealed class PowerfinIndexService
             IncludeItemTypes = [BaseItemKind.Audio],
             Recursive = true
         };
-
-        if (parentId.HasValue && parentId.Value != Guid.Empty)
-        {
-            query.AncestorIds = [parentId.Value];
-        }
 
         var allAudio = _libraryManager.GetItemList(query);
         var nowUtc = DateTime.UtcNow;
@@ -197,7 +189,6 @@ public sealed class PowerfinIndexService
                 || albumEntity?.HasImage(ImageType.Primary) == true
                 || (albumId != Guid.Empty && _libraryManager.GetItemById(albumId)?.HasImage(ImageType.Primary) == true),
             HasLyrics = hasSidecarLrc,
-            WaveformBase64 = _mediaService.TryReadCachedWaveformBase64(audio.Id),
             ModifiedEpochMs = new DateTimeOffset(effectiveModifiedUtc).ToUnixTimeMilliseconds()
         };
     }

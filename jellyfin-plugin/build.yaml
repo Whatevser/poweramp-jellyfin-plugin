@@ -1,17 +1,16 @@
 name: "Powerfin Bridge"
 guid: "d8f62a4b-9c31-4e72-b1a8-5e2c9f01a742"
-version: "1.0.0.0"
+version: "1.1.0.0"
 targetAbi: "12.4.0.0"
 framework: "net10.0"
 owner: "powerfin"
-overview: "Sub-second delta music sync, Poweramp waveforms, and deterministic byte-range cached streaming."
+overview: "Sub-second delta music sync and deterministic byte-range cached audio transcoding."
 description: >
   Companion Jellyfin 12.x plugin for the Powerfin Android Track Provider add-on.
-  Provides fast incremental sync, server-side 100-bar seekbar waveform extraction,
-  rock-solid HTTP 206 byte-range audio serving, optional Opus/AAC transcode caching,
-  and direct scrobble/favorite writeback.
+  Provides fast incremental delta sync and optional server-cached Opus/AAC/MP3
+  transcoding with exact HTTP 206 byte-range seeking.
 category: "General"
 artifacts:
   - "Jellyfin.Plugin.Powerfin.dll"
 changelog: >
-  Initial release targeting Jellyfin 12.x (.NET 10).
+  v1.1.0.0: Removed waveform extraction and redundant endpoints; lean delta sync and cached transcoding.

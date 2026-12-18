@@ -9,8 +9,7 @@ namespace Jellyfin.Plugin.Powerfin;
 
 /// <summary>
 /// Powerfin Companion Plugin for Jellyfin 12.x.
-/// Provides sub-second delta music sync, precomputed Poweramp seekbar waveforms,
-/// deterministic byte-range static/transcode audio serving, and scrobble writeback.
+/// Provides sub-second delta music sync and deterministic byte-range cached audio transcoding.
 /// </summary>
 public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
 {
@@ -29,7 +28,7 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
     public override Guid Id => PluginId;
 
     public override string Description =>
-        "High-speed delta sync, Poweramp waveform extraction, and byte-range cached audio streaming for the Powerfin Android add-on.";
+        "High-speed delta sync and deterministic byte-range cached audio transcoding for the Powerfin Android add-on.";
 
     public IEnumerable<PluginPageInfo> GetPages()
     {

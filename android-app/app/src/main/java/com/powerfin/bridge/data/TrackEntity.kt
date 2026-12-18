@@ -84,6 +84,7 @@ data class PluginDiagnostic(
     val summary: String = "Not checked yet.",
     val pluginVersion: String = "",
     val capabilities: List<String> = emptyList(),
+    val transcodeCacheEnabled: Boolean = false,
     val debugDetails: String = ""
 )
 
@@ -210,7 +211,6 @@ data class TrackEntity(
     val playCount: Int,
     val hasCover: Boolean,
     val hasLyrics: Boolean,
-    val waveform: ByteArray?,
     val lyrics: String?,
     val modifiedMs: Long,
     val isCached: Boolean = false,
@@ -321,9 +321,6 @@ data class AppConfig(
 
     val isConfigured: Boolean
         get() = serverUrl.isNotBlank() && userId.isNotBlank() && accessToken.isNotBlank()
-
-    val cacheUnlimited: Boolean
-        get() = cachePolicy == CachePolicy.FOREVER
 
     /**
      * True whenever traffic must pass through Powerfin's OkHttp stack (forward proxy or

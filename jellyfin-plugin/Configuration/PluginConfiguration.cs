@@ -5,11 +5,6 @@ namespace Jellyfin.Plugin.Powerfin.Configuration;
 public class PluginConfiguration : BasePluginConfiguration
 {
     /// <summary>
-    /// Enable server-side 100-bar Poweramp seekbar waveform extraction using Jellyfin's bundled ffmpeg.
-    /// </summary>
-    public bool EnableWaveformExtraction { get; set; } = true;
-
-    /// <summary>
     /// Enable on-demand deterministic audio transcode caching (e.g. FLAC -> Opus) with intact metadata & byte ranges.
     /// </summary>
     public bool EnableTranscodeCache { get; set; } = true;
@@ -30,12 +25,12 @@ public class PluginConfiguration : BasePluginConfiguration
     public int MaxTranscodeCacheGb { get; set; } = 20;
 
     /// <summary>
-    /// Maximum concurrent ffmpeg jobs for waveform extraction and transcoding.
+    /// Maximum concurrent ffmpeg jobs for on-demand transcoding.
     /// </summary>
     public int MaxFfmpegConcurrency { get; set; } = 2;
 
     /// <summary>
-    /// Optional custom directory for Powerfin waveforms & transcode cache. Leave empty to use Jellyfin's plugin data path.
+    /// Optional custom directory for Powerfin's transcode cache. Leave empty to use Jellyfin's plugin data path.
     /// </summary>
     public string CustomCacheDirectory { get; set; } = string.Empty;
 }

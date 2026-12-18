@@ -1,7 +1,6 @@
 package com.powerfin.bridge.network
 
 import android.os.Build
-import android.util.Base64
 import com.powerfin.bridge.data.AppConfig
 import com.powerfin.bridge.data.HttpScheme
 import com.powerfin.bridge.data.JellyfinLibrary
@@ -130,7 +129,7 @@ class JellyfinApiClient {
 
     fun buildJellyfinAuthValue(deviceId: String, accessToken: String? = null): String {
         val safeDevice = Build.MODEL.replace("\"", "").ifBlank { "Android" }
-        val base = """MediaBrowser Client="Powerfin", Device="$safeDevice", DeviceId="$deviceId", Version="1.0.0""""
+        val base = """MediaBrowser Client="Powerfin", Device="$safeDevice", DeviceId="$deviceId", Version="1.1.0""""
         return if (!accessToken.isNullOrBlank()) """$base, Token="$accessToken"""" else base
     }
 
@@ -261,7 +260,12 @@ class JellyfinApiClient {
                         )
                     }
 
-                    val version = json.optStringAny("version", "Version", defaultValue = "1.0.0")
+                    val version = json.optStringAny("version", "Version", defaultValue = "1.1.0")
+                    val transcodeEnabled = json.optBooleanAny(
+                        "transcodeCacheEnabled",
+                        "TranscodeCacheEnabled",
+                        defaultValue = true
+                    )
                     val capsArr = json.optJSONArrayAny("capabilities", "Capabilities")
                     val caps = buildList {
                         if (capsArr != null) {
@@ -279,6 +283,7 @@ class JellyfinApiClient {
                             summary = "Plugin v$version responded to /ping, but /Powerfin/sync failed.",
                             pluginVersion = version,
                             capabilities = caps,
+                            transcodeCacheEnabled = false,
                             debugDetails = syncCheck
                         )
                     }
@@ -289,6 +294,7 @@ class JellyfinApiClient {
                         summary = "Powerfin Plugin v$version active ($capsLabel) · ${elapsedMs}ms",
                         pluginVersion = version,
                         capabilities = caps,
+                        transcodeCacheEnabled = transcodeEnabled,
                         debugDetails = "GET $pingUrl -> 200 OK (${elapsedMs}ms)"
                     )
                 }
@@ -318,7 +324,7 @@ class JellyfinApiClient {
 
                     return PluginDiagnostic(
                         state = PluginHealthState.NOT_INSTALLED,
-                        summary = "Powerfin plugin not installed — using Standard Jellyfin API mode.",
+                        summary = "Powerfin plugin not installed — Standard Jellyfin API mode (Original audio; delta sync & cached transcoding unavailable).",
                         debugDetails = "GET $pingUrl -> HTTP 404 (${elapsedMs}ms). Not listed in /Plugins."
                     )
                 }
@@ -716,7 +722,6 @@ class JellyfinApiClient {
             playCount = userData?.optInt("PlayCount", 0) ?: 0,
             hasCover = (imageTags != null && imageTags.has("Primary")) || obj.optString("AlbumPrimaryImageTag").isNotBlank(),
             hasLyrics = obj.optBoolean("HasLyrics", false),
-            waveform = null,
             lyrics = null,
             modifiedMs = parseIsoTimestampMs(obj.optString("DateCreated", ""))
         )
@@ -728,11 +733,15 @@ class JellyfinApiClient {
     }
 
     /**
-     * Builds the authenticated audio download/stream URL for both Plugin and Standard modes.
+     * Builds the authenticated audio download/stream URL.
+     * Transcoded codecs (Opus/AAC/MP3) are strictly gated behind Enhanced Plugin Mode so
+     * Standard Jellyfin API mode always downloads clean Original files with reliable seeking.
      */
     fun buildAudioUrl(config: AppConfig, track: TrackEntity, includeTokenQuery: Boolean = false): String {
         val baseUrl = normalizeUrl(config.serverUrl)
-        val wantTranscode = config.preferredCodec != "original"
+        val wantTranscode = config.serverMode == ServerMode.POWERFIN_PLUGIN &&
+            !config.preferredCodec.equals("original", ignoreCase = true)
+
         val url = if (config.serverMode == ServerMode.POWERFIN_PLUGIN) {
             if (wantTranscode) {
                 "$baseUrl/Powerfin/audio/${track.id}?codec=${config.preferredCodec}&bitrate=${config.preferredBitrateKbps}"
@@ -740,19 +749,7 @@ class JellyfinApiClient {
                 "$baseUrl/Powerfin/audio/${track.id}?codec=original"
             }
         } else {
-            if (wantTranscode) {
-                val bps = config.preferredBitrateKbps * 1000
-                "$baseUrl/Audio/${track.id}/universal" +
-                    "?UserId=${config.userId}" +
-                    "&DeviceId=${config.deviceId}" +
-                    "&MaxStreamingBitrate=$bps" +
-                    "&Container=${config.preferredCodec}" +
-                    "&AudioCodec=${config.preferredCodec}" +
-                    "&TranscodingContainer=${config.preferredCodec}" +
-                    "&TranscodingProtocol=http"
-            } else {
-                "$baseUrl/Items/${track.id}/Download"
-            }
+            "$baseUrl/Items/${track.id}/Download"
         }
 
         return if (includeTokenQuery) {
@@ -798,26 +795,6 @@ class JellyfinApiClient {
 
     fun fetchLyrics(config: AppConfig, trackId: String): String? {
         val baseUrl = normalizeUrl(config.serverUrl)
-        val client = httpClientFor(config)
-
-        if (config.serverMode == ServerMode.POWERFIN_PLUGIN) {
-            val pluginReq = Request.Builder()
-                .url("$baseUrl/Powerfin/lyrics/$trackId")
-                .applyProxyAndAuthHeaders(config)
-                .get()
-                .build()
-            val sidecar = runCatching {
-                client.newCall(pluginReq).execute().use { resp ->
-                    if (!resp.isSuccessful) return@use null
-                    JSONObject(resp.body?.string().orEmpty())
-                        .optStringAny("content", "Content")
-                        .takeIf { it.isNotBlank() }
-                }
-            }.getOrNull()
-            if (sidecar != null) return sidecar
-        }
-
-        // Standard Jellyfin lyrics endpoint (supports embedded lyrics + Jellyfin lyric providers)
         val stdReq = Request.Builder()
             .url("$baseUrl/Audio/$trackId/Lyrics")
             .applyProxyAndAuthHeaders(config)
@@ -825,7 +802,7 @@ class JellyfinApiClient {
             .build()
 
         return try {
-            client.newCall(stdReq).execute().use { resp ->
+            httpClientFor(config).newCall(stdReq).execute().use { resp ->
                 if (!resp.isSuccessful) return null
                 val json = JSONObject(resp.body?.string().orEmpty())
                 convertJellyfinLyricsJsonToLrc(json)
@@ -835,31 +812,15 @@ class JellyfinApiClient {
         }
     }
 
-    fun scrobblePlayed(config: AppConfig, trackId: String, isFavorite: Boolean? = null) {
+    fun scrobblePlayed(config: AppConfig, trackId: String) {
         val baseUrl = normalizeUrl(config.serverUrl)
-        val client = httpClientFor(config)
         runCatching {
-            if (config.serverMode == ServerMode.POWERFIN_PLUGIN) {
-                val payload = JSONObject()
-                    .put("itemId", trackId)
-                    .put("markPlayed", true)
-                    .put("playedAtEpochMs", System.currentTimeMillis())
-                if (isFavorite != null) payload.put("isFavorite", isFavorite)
-
-                val req = Request.Builder()
-                    .url("$baseUrl/Powerfin/scrobble")
-                    .applyProxyAndAuthHeaders(config)
-                    .post(payload.toString().toRequestBody(jsonMediaType))
-                    .build()
-                client.newCall(req).execute().close()
-            } else {
-                val req = Request.Builder()
-                    .url("$baseUrl/Users/${config.userId}/PlayedItems/$trackId")
-                    .applyProxyAndAuthHeaders(config)
-                    .post("".toRequestBody(jsonMediaType))
-                    .build()
-                client.newCall(req).execute().close()
-            }
+            val req = Request.Builder()
+                .url("$baseUrl/Users/${config.userId}/PlayedItems/$trackId")
+                .applyProxyAndAuthHeaders(config)
+                .post("".toRequestBody(null))
+                .build()
+            httpClientFor(config).newCall(req).execute().close()
         }
     }
 
@@ -905,10 +866,6 @@ class JellyfinApiClient {
                 val obj = tracksArr.getJSONObject(i)
                 val trackId = obj.optStringAny("id", "Id")
                 if (trackId.isBlank()) continue
-                val waveB64 = obj.optStringAny("waveformBase64", "WaveformBase64")
-                val waveBytes = if (waveB64.isNotBlank()) {
-                    runCatching { Base64.decode(waveB64, Base64.DEFAULT) }.getOrNull()
-                } else null
 
                 tracks.add(
                     TrackEntity(
@@ -932,7 +889,6 @@ class JellyfinApiClient {
                         playCount = obj.optIntAny("playCount", "PlayCount", defaultValue = 0),
                         hasCover = obj.optBooleanAny("hasCover", "HasCover", defaultValue = false),
                         hasLyrics = obj.optBooleanAny("hasLyrics", "HasLyrics", defaultValue = false),
-                        waveform = waveBytes,
                         lyrics = null,
                         modifiedMs = obj.optLongAny("modifiedEpochMs", "ModifiedEpochMs", defaultValue = System.currentTimeMillis())
                     )

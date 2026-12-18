@@ -76,6 +76,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import com.powerfin.bridge.BuildConfig
 import com.powerfin.bridge.cache.TrackCacheManager
 import com.powerfin.bridge.data.AppConfig
 import com.powerfin.bridge.data.CacheEvictionPreview
@@ -704,7 +705,7 @@ private fun PowerfinScreen() {
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Powerfin — Poweramp Bridge", fontWeight = FontWeight.SemiBold) }
+                title = { Text("Powerfin v${BuildConfig.VERSION_NAME}", fontWeight = FontWeight.SemiBold) }
             )
         }
     ) { innerPadding ->
@@ -1570,8 +1571,16 @@ private fun PowerfinScreen() {
                     Text("Uncached Playback Strategy", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         PlaybackStrategy.entries.forEach { strat ->
+                            val strategyAvailable = !config.requiresPowerfinNetworkProxy ||
+                                strat == PlaybackStrategy.PROGRESSIVE_BURST_CACHE
+                            val effectiveStrategy = if (config.requiresPowerfinNetworkProxy) {
+                                PlaybackStrategy.PROGRESSIVE_BURST_CACHE
+                            } else {
+                                config.playbackStrategy
+                            }
                             FilterChip(
-                                selected = config.playbackStrategy == strat,
+                                selected = effectiveStrategy == strat,
+                                enabled = strategyAvailable,
                                 onClick = {
                                     db.saveConfig(config.copy(playbackStrategy = strat))
                                     notifyProviderChanged()
@@ -1583,11 +1592,16 @@ private fun PowerfinScreen() {
                     }
                     if (config.requiresPowerfinNetworkProxy) {
                         Text(
-                            text = "Note: Forward/reverse proxy auth is active, so audio routes through Progressive Burst-Cache automatically.",
+                            text = "Forward/reverse proxy auth is active, so Direct Stream is disabled and audio routes through Progressive Burst-Cache.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
+
+                    val transcodingAvailable = config.isConfigured &&
+                        config.serverMode == ServerMode.POWERFIN_PLUGIN &&
+                        (pluginDiag.state != PluginHealthState.HEALTHY || pluginDiag.transcodeCacheEnabled)
+                    val effectiveCodec = if (transcodingAvailable) config.preferredCodec else "original"
 
                     Text("Audio Codec for Downloads & Cache", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                     Row(
@@ -1595,8 +1609,10 @@ private fun PowerfinScreen() {
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         listOf("original" to "Original", "opus" to "Opus 192k", "aac" to "AAC 192k", "mp3" to "MP3 192k").forEach { (code, label) ->
+                            val chipEnabled = code == "original" || transcodingAvailable
                             FilterChip(
-                                selected = config.preferredCodec == code,
+                                selected = effectiveCodec == code,
+                                enabled = chipEnabled,
                                 onClick = {
                                     db.saveConfig(config.copy(preferredCodec = code))
                                     notifyProviderChanged()
@@ -1605,6 +1621,19 @@ private fun PowerfinScreen() {
                                 label = { Text(label) }
                             )
                         }
+                    }
+                    if (!transcodingAvailable) {
+                        Text(
+                            text = when {
+                                !config.isConfigured -> "Sign in to detect Jellyfin plugin capabilities (Original audio used by default)."
+                                config.serverMode != ServerMode.POWERFIN_PLUGIN ->
+                                    "Cached Opus/AAC/MP3 transcoding requires the Powerfin Jellyfin plugin (using Original files in Standard API mode)."
+                                else ->
+                                    "Transcode caching is disabled in your Jellyfin Powerfin plugin settings (using Original files)."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
 
                     Row(
@@ -1741,6 +1770,7 @@ private fun PowerfinScreen() {
                             Text(if (batteryExempt) "Battery Unrestricted" else "Disable Battery Limit")
                         }
                         OutlinedButton(
+                            enabled = config.isConfigured,
                             onClick = {
                                 notifyProviderChanged(forceRescan = true, cause = "manual_poweramp_rescan")
                                 statusMessage = "Sent targeted provider rescan request to Poweramp."

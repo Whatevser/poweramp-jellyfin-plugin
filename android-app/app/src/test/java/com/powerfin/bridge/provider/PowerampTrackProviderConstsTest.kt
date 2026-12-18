@@ -57,7 +57,6 @@ class PowerampTrackProviderConstsTest {
             playCount = 3,
             hasCover = true,
             hasLyrics = false,
-            waveform = null,
             lyrics = null,
             modifiedMs = 1700000000000L,
             isCached = true
@@ -67,10 +66,8 @@ class PowerampTrackProviderConstsTest {
         assertEquals("track%3Aabc123", entryPath)
 
         // Folder display names must never contain unescaped path separators
-        val artistSeg = PowerfinCanonicalPaths.artistDisplayNameFor(track.albumArtist)
         val albumSeg = PowerfinCanonicalPaths.albumDisplayNameFor(track.album)
         val albumFolderSeg = PowerfinCanonicalPaths.albumFolderDisplayNameFor(track.album, track.albumArtist)
-        assertEquals("AC／DC", artistSeg)
         assertEquals("Back／In_Black", albumSeg)
         assertEquals("Back／In_Black — AC／DC", albumFolderSeg)
         assertFalse(albumFolderSeg.contains('/'))

@@ -1,5 +1,9 @@
 package com.powerfin.bridge.network
 
+import com.powerfin.bridge.data.AppConfig
+import com.powerfin.bridge.data.HttpScheme
+import com.powerfin.bridge.data.ServerMode
+import com.powerfin.bridge.data.TrackEntity
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -159,6 +163,58 @@ class JellyfinPluginJsonParsingTest {
         assertEquals(
             "http://localhost:8096/Items/7e64e319657a9516ec78490da03edccb/Refresh?Recursive=true&ImageRefreshMode=Default&MetadataRefreshMode=Default&ReplaceAllImages=false&ReplaceAllMetadata=false",
             refreshUrl
+        )
+    }
+
+    @Test
+    fun transcodingAudioUrlIsStrictlyGatedBehindPluginMode() {
+        val api = JellyfinApiClient()
+        val track = TrackEntity(
+            id = "track123",
+            title = "Song",
+            artist = "Artist",
+            albumArtist = "Artist",
+            album = "Album",
+            albumId = "alb1",
+            genre = "Rock",
+            trackNumber = 1,
+            discNumber = 1,
+            year = 2024,
+            durationMs = 200_000L,
+            bitrate = 320_000,
+            sizeBytes = 5_000_000L,
+            container = "flac",
+            mimeType = "audio/flac",
+            fileName = "01. Song.flac",
+            isFavorite = false,
+            playCount = 0,
+            hasCover = true,
+            hasLyrics = false,
+            lyrics = null,
+            modifiedMs = 1700000000000L
+        )
+
+        val standardCfg = AppConfig(
+            serverScheme = HttpScheme.HTTP,
+            serverHost = "localhost",
+            serverPort = "8096",
+            serverMode = ServerMode.STANDARD_JELLYFIN,
+            preferredCodec = "opus",
+            preferredBitrateKbps = 192
+        )
+        assertEquals(
+            "http://localhost:8096/Items/track123/Download",
+            api.buildAudioUrl(standardCfg, track)
+        )
+
+        val pluginCfg = standardCfg.copy(serverMode = ServerMode.POWERFIN_PLUGIN)
+        assertEquals(
+            "http://localhost:8096/Powerfin/audio/track123?codec=opus&bitrate=192",
+            api.buildAudioUrl(pluginCfg, track)
+        )
+        assertEquals(
+            "http://localhost:8096/Powerfin/audio/track123?codec=original",
+            api.buildAudioUrl(pluginCfg.copy(preferredCodec = "original"), track)
         )
     }
 }

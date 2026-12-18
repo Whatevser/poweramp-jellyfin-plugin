@@ -506,13 +506,9 @@ class PowerfinDocumentsProvider : DocumentsProvider() {
                     if (useDynamicUrl) PowerampTrackProviderConsts.DYNAMIC_URL else null
                 )
                 PowerampTrackProviderConsts.COLUMN_TRACK_WAVE -> {
-                    // Precomputed 100-bar waveform from Jellyfin plugin, or constant empty ByteArray(0)
-                    // so Poweramp never downloads remote audio just to scan waves and row state never mutates.
-                    if (track.waveform != null && track.waveform.isNotEmpty()) {
-                        row.add(track.waveform)
-                    } else {
-                        row.add(ByteArray(0))
-                    }
+                    // Always return an empty wave so Poweramp uses its default seekbar without
+                    // downloading remote audio files just to scan wave peaks.
+                    row.add(ByteArray(0))
                 }
                 PowerampTrackProviderConsts.COLUMN_TRACK_LYRICS -> row.add(
                     if (includeLyrics && !lyricsAreSynced) resolvedLyrics else null
@@ -585,9 +581,6 @@ internal object PowerfinCanonicalPaths {
 
     fun sanitizeFolderSegment(raw: String, fallback: String): String =
         raw.replace('/', '／').replace('\\', '_').trim().ifBlank { fallback }
-
-    fun artistDisplayNameFor(albumArtist: String): String =
-        sanitizeFolderSegment(albumArtist, "Unknown Artist")
 
     fun albumDisplayNameFor(album: String): String =
         sanitizeFolderSegment(album, "Unknown Album")

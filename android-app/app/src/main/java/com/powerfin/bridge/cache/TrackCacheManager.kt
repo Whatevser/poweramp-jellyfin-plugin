@@ -16,6 +16,7 @@ import com.powerfin.bridge.data.CacheEvictionPreview
 import com.powerfin.bridge.data.CachePolicy
 import com.powerfin.bridge.data.CoverCacheStats
 import com.powerfin.bridge.data.PowerfinDatabase
+import com.powerfin.bridge.data.ServerMode
 import com.powerfin.bridge.data.TrackEntity
 import com.powerfin.bridge.network.JellyfinApiClient
 import com.powerfin.bridge.provider.PowerampScannerHelper
@@ -54,16 +55,6 @@ class TrackCacheManager(private val context: Context) {
     val coverCacheDir: File by lazy {
         (appContext.getExternalFilesDir("cover_cache") ?: File(appContext.filesDir, "cover_cache"))
             .apply { mkdirs() }
-    }
-
-    /**
-     * Zero-DB, zero-Keystore fast check used inside PowerfinDocumentsProvider cursor scans.
-     * Avoids scanning disk or decrypting settings for uncached tracks.
-     */
-    fun isTrackCachedFast(track: TrackEntity): Boolean {
-        if (!track.isCached || track.cachedPath.isNullOrBlank()) return false
-        val file = File(track.cachedPath)
-        return file.exists() && file.length() > 0L
     }
 
     fun isNetworkAvailable(): Boolean {
@@ -469,6 +460,9 @@ class TrackCacheManager(private val context: Context) {
     }
 
     private fun resolveCacheExtension(config: AppConfig, track: TrackEntity): String {
+        if (config.serverMode != ServerMode.POWERFIN_PLUGIN) {
+            return track.container.lowercase().ifBlank { "mp3" }
+        }
         return when (config.preferredCodec.lowercase()) {
             "opus" -> "opus"
             "aac" -> "m4a"
