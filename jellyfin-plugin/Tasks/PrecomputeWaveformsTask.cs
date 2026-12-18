@@ -48,7 +48,7 @@ public sealed class PrecomputeWaveformsTask : IScheduledTask
         var items = _libraryManager.GetItemList(new InternalItemsQuery
         {
             IncludeItemTypes = [BaseItemKind.Audio],
-            IsRecursive = true
+            Recursive = true
         });
 
         int total = items.Count;

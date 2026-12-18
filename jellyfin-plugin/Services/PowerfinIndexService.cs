@@ -60,7 +60,7 @@ public sealed class PowerfinIndexService
         var query = new InternalItemsQuery(user)
         {
             IncludeItemTypes = [BaseItemKind.Audio],
-            IsRecursive = true
+            Recursive = true
         };
 
         var allAudio = _libraryManager.GetItemList(query);
@@ -138,7 +138,10 @@ public sealed class PowerfinIndexService
             ext = (audio.Container ?? "mp3").ToLowerInvariant();
         }
 
-        var albumId = audio.AlbumId != Guid.Empty ? audio.AlbumId : audio.ParentId;
+        var albumEntity = audio.AlbumEntity;
+        var albumId = albumEntity is not null && albumEntity.Id != Guid.Empty
+            ? albumEntity.Id
+            : audio.ParentId;
         var primaryArtist = audio.Artists.FirstOrDefault()
             ?? audio.AlbumArtists.FirstOrDefault()
             ?? "Unknown Artist";
@@ -167,7 +170,9 @@ public sealed class PowerfinIndexService
             FileName = !string.IsNullOrWhiteSpace(path) ? Path.GetFileName(path) : $"{audio.Id:N}.{ext}",
             IsFavorite = isFavorite,
             PlayCount = playCount,
-            HasCover = audio.HasImage(ImageType.Primary) || (albumId != Guid.Empty && _libraryManager.GetItemById(albumId)?.HasImage(ImageType.Primary) == true),
+            HasCover = audio.HasImage(ImageType.Primary)
+                || albumEntity?.HasImage(ImageType.Primary) == true
+                || (albumId != Guid.Empty && _libraryManager.GetItemById(albumId)?.HasImage(ImageType.Primary) == true),
             HasLyrics = hasSidecarLrc,
             WaveformBase64 = _mediaService.TryReadCachedWaveformBase64(audio.Id),
             ModifiedEpochMs = new DateTimeOffset(effectiveModifiedUtc).ToUnixTimeMilliseconds()
