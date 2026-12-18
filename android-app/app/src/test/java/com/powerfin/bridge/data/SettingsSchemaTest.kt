@@ -65,7 +65,6 @@ class SettingsSchemaTest {
             cachePolicy = CachePolicy.LAST_N_TRACKS,
             maxCacheMb = 16_000,
             maxCachedTracks = 250,
-            playbackStrategy = PlaybackStrategy.DIRECT_STREAM_PLUS_CACHE,
             preferredCodec = "opus",
             preferredBitrateKbps = 256,
             precacheNextCount = 4,
@@ -206,7 +205,7 @@ class SettingsSchemaTest {
     }
 
     @Test
-    fun legacyBackupWithRemovedMarkCachedKeyImportsCleanly() {
+    fun legacyBackupWithRemovedKeysImportsCleanly() {
         val legacyJson = """
             {
               "app": "Powerfin",
@@ -214,13 +213,17 @@ class SettingsSchemaTest {
               "includesCredentials": false,
               "settings": {
                 "serverHost": "music.example.com",
-                "markCachedInPoweramp": "true"
+                "markCachedInPoweramp": "true",
+                "playbackStrategy": "burst",
+                "precacheNextCount": "0"
               }
             }
         """.trimIndent()
 
         val result = SettingsBackupCodec.importFromJson(legacyJson, AppConfig())
         assertEquals("music.example.com", result.config.serverHost)
+        assertEquals(0, result.config.precacheNextCount)
         assertTrue(result.ignoredUnknownKeys.contains("markCachedInPoweramp"))
+        assertTrue(result.ignoredUnknownKeys.contains("playbackStrategy"))
     }
 }

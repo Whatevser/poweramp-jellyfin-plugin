@@ -19,7 +19,6 @@ import com.powerfin.bridge.R
 import com.powerfin.bridge.cache.TrackCacheManager
 import com.powerfin.bridge.data.AppConfig
 import com.powerfin.bridge.data.CachedTracksSort
-import com.powerfin.bridge.data.PlaybackStrategy
 import com.powerfin.bridge.data.PowerfinDatabase
 import com.powerfin.bridge.data.TrackEntity
 import com.powerfin.bridge.network.JellyfinApiClient
@@ -233,7 +232,7 @@ class PowerfinDocumentsProvider : DocumentsProvider() {
             ?: throw FileNotFoundException("Track not found in Powerfin catalog: $trackId")
 
         return try {
-            cacheManager.openTrackForPoweramp(track)
+            cacheManager.openTrackFdFallback(track)
         } catch (ex: Throwable) {
             Log.w(TAG, "openDocument($documentId) failed: ${ex.message}")
             throw FileNotFoundException("Unable to open track $trackId: ${ex.message}")
@@ -451,8 +450,6 @@ class PowerfinDocumentsProvider : DocumentsProvider() {
         track: TrackEntity,
         includeLyrics: Boolean
     ) {
-        val useDynamicUrl = config.playbackStrategy == PlaybackStrategy.DIRECT_STREAM_PLUS_CACHE
-
         val extraPaFlags = if (track.hasLyrics || !track.lyrics.isNullOrBlank()) {
             PowerampTrackProviderConsts.FLAG_HAS_LYRICS
         } else 0
@@ -496,9 +493,7 @@ class PowerfinDocumentsProvider : DocumentsProvider() {
                 // Official Poweramp TrackProvider custom columns
                 PowerampTrackProviderConsts.COLUMN_FLAGS -> row.add(extraPaFlags)
                 PowerampTrackProviderConsts.COLUMN_TRACK_ALT -> row.add(trackAlt)
-                PowerampTrackProviderConsts.COLUMN_URL -> row.add(
-                    if (useDynamicUrl) PowerampTrackProviderConsts.DYNAMIC_URL else null
-                )
+                PowerampTrackProviderConsts.COLUMN_URL -> row.add(PowerampTrackProviderConsts.DYNAMIC_URL)
                 PowerampTrackProviderConsts.COLUMN_TRACK_WAVE -> {
                     // Always return an empty wave so Poweramp uses its default seekbar without
                     // downloading remote audio files just to scan wave peaks.

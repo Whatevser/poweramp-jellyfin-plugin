@@ -1,6 +1,10 @@
 package com.powerfin.bridge.provider
 
 import com.powerfin.bridge.cache.TrackCacheManager
+import com.powerfin.bridge.data.AppConfig
+import com.powerfin.bridge.data.CachedCodecFormatter
+import com.powerfin.bridge.data.CatalogSyncDiff
+import com.powerfin.bridge.data.ServerMode
 import com.powerfin.bridge.data.TrackEntity
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -100,5 +104,69 @@ class PowerampTrackProviderConstsTest {
         assertEquals("audio/mp4", TrackCacheManager.resolveMimeTypeForFile(File("abc.m4a"), "audio/flac"))
         assertEquals("audio/mpeg", TrackCacheManager.resolveMimeTypeForFile(File("abc.mp3"), "audio/flac"))
         assertEquals("audio/flac", TrackCacheManager.resolveMimeTypeForFile(File("abc.flac"), "audio/mpeg"))
+    }
+
+    @Test
+    fun cachedCodecFormatterAndSyncDiffSummariesAreAccurate() {
+        val base = TrackEntity(
+            id = "t1",
+            title = "Track",
+            artist = "Artist",
+            albumArtist = "Artist",
+            album = "Album",
+            albumId = "a1",
+            genre = "Rock",
+            trackNumber = 1,
+            discNumber = 1,
+            year = 2024,
+            durationMs = 200_000L,
+            bitrate = 320_000,
+            sizeBytes = 8_000_000L,
+            container = "mp3",
+            mimeType = "audio/mpeg",
+            fileName = "01. Track.mp3",
+            isFavorite = false,
+            playCount = 0,
+            hasCover = true,
+            hasLyrics = false,
+            lyrics = null,
+            modifiedMs = 1700000000000L,
+            isCached = true
+        )
+
+        assertEquals(
+            "OPUS 192k (from MP3)",
+            CachedCodecFormatter.format(base.copy(cachedPath = "/cache/t1.opus", cachedCodec = "opus:192"))
+        )
+        assertEquals(
+            "MP3 192k (transcoded)",
+            CachedCodecFormatter.format(base.copy(cachedPath = "/cache/t1.mp3", cachedCodec = "mp3:192"))
+        )
+        assertEquals(
+            "AAC/M4A 192k (from FLAC)",
+            CachedCodecFormatter.format(base.copy(container = "flac", cachedPath = "/cache/t1.m4a", cachedCodec = "aac:192"))
+        )
+        assertEquals(
+            "FLAC (Original)",
+            CachedCodecFormatter.format(base.copy(container = "flac", cachedPath = "/cache/t1.flac", cachedCodec = "original"))
+        )
+        assertEquals(
+            "OPUS (from MP3)",
+            CachedCodecFormatter.format(base.copy(cachedPath = "/cache/t1.opus", cachedCodec = ""))
+        )
+
+        val pluginOpusCfg = AppConfig(serverMode = ServerMode.POWERFIN_PLUGIN, preferredCodec = "opus", preferredBitrateKbps = 192)
+        assertEquals("opus:192", TrackCacheManager.resolveCachedCodecTag(pluginOpusCfg, "live"))
+        assertEquals("original", TrackCacheManager.resolveCachedCodecTag(pluginOpusCfg, "original"))
+        assertEquals("original", TrackCacheManager.resolveCachedCodecTag(pluginOpusCfg.copy(serverMode = ServerMode.STANDARD_JELLYFIN), null))
+
+        assertEquals(
+            "No changes — library up to date (1785 tracks)",
+            CatalogSyncDiff(added = 0, updated = 0, deleted = 0, total = 1785).formatSummary()
+        )
+        assertEquals(
+            "+3 added, 2 updated, 1 removed (1787 total)",
+            CatalogSyncDiff(added = 3, updated = 2, deleted = 1, total = 1787).formatSummary()
+        )
     }
 }

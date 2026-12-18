@@ -14,8 +14,8 @@ Powerfin connects your **Jellyfin 12.x** music library directly to **Poweramp** 
 - **Offline Audio & Album Art Caching:**
   - Stores cached tracks and lightweight deduplicated album covers in persistent app storage (`getExternalFilesDir`) so Android's cache cleaner never wipes them.
   - Flexible retention policies: **Forever (Unlimited)**, **Size Limit (1–32,000 MB)**, or **Last N Played Tracks**, with confirmation previews before any change evicts existing cached songs.
-  - Live progress bars for full-library Wi-Fi caching and album-art prefetching, plus a built-in **Cached Tracks** browser (Most Recent / Largest / A–Z).
-  - Two playback strategies: **Live Stream + Cache (proxy-safe, recommended)** (routes through an internal `127.0.0.1` streaming & caching bridge that supports Forward & Reverse Proxies, streams live chunked transcodes immediately, caches in 1× bandwidth, and serves cached songs 100% offline with full seeking) and **Progressive ProxyFD (legacy FUSE)** (direct kernel FD once cached).
+  - Live progress bars for full-library Wi-Fi caching and album-art prefetching, configurable lookahead pre-caching (`Off` / `1` / `2` / `3` / `5` next tracks), and a built-in **Cached Tracks** browser (Most Recent / Largest / A–Z) showing exact cached codec & transcode source per track.
+  - Unified proxy-safe **Live Stream + Cache** architecture via an internal `127.0.0.1` loopback bridge: supports Forward & Reverse Proxies, live-streams cold transcodes immediately, caches in 1× bandwidth, and serves cached songs 100% offline with exact HTTP `206` seeking.
 - **Networking, Proxies & Backup:**
   - Structured Server URL form (`https://` / `http://`, host auto-parse, port defaulting to `8096`).
   - Optional **Forward Proxy** (HTTP or HTTPS proxy endpoint with optional HTTP Basic credentials) and **Reverse Proxy** (base path, Basic Auth using `X-Emby-Authorization`, and custom headers).

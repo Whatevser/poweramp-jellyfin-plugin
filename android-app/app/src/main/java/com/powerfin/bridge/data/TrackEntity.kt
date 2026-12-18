@@ -20,16 +20,6 @@ enum class ServerMode(val wireValue: String, val label: String) {
     }
 }
 
-enum class PlaybackStrategy(val wireValue: String, val label: String) {
-    DIRECT_STREAM_PLUS_CACHE("direct", "Live Stream + Cache (proxy-safe, recommended)"),
-    PROGRESSIVE_BURST_CACHE("burst", "Progressive ProxyFD (legacy FUSE)");
-
-    companion object {
-        fun fromWire(value: String?): PlaybackStrategy =
-            entries.firstOrNull { it.wireValue == value } ?: DIRECT_STREAM_PLUS_CACHE
-    }
-}
-
 enum class CachePolicy(val wireValue: String, val label: String, val description: String) {
     FOREVER(
         wireValue = "forever",
@@ -216,8 +206,85 @@ data class TrackEntity(
     val isCached: Boolean = false,
     val cachedPath: String? = null,
     val cachedSize: Long = 0L,
+    val cachedCodec: String = "",
     val lastAccessedMs: Long = 0L
 )
+
+data class CatalogSyncDiff(
+    val added: Int,
+    val updated: Int,
+    val deleted: Int,
+    val total: Int
+) {
+    val hasChanges: Boolean
+        get() = added > 0 || updated > 0 || deleted > 0
+
+    fun formatSummary(): String {
+        if (!hasChanges) {
+            return "No changes — library up to date ($total tracks)"
+        }
+        val parts = ArrayList<String>(3)
+        if (added > 0) parts.add("+$added added")
+        if (updated > 0) parts.add("$updated updated")
+        if (deleted > 0) parts.add("$deleted removed")
+        return "${parts.joinToString(", ")} ($total total)"
+    }
+}
+
+object CachedCodecFormatter {
+    /**
+     * Formats a concise codec/transcode badge for the Cached Tracks list, e.g.:
+     * - "OPUS 192k (from MP3)"
+     * - "AAC/M4A 192k (from FLAC)"
+     * - "MP3 192k (transcoded)"
+     * - "FLAC (Original)"
+     */
+    fun format(track: TrackEntity): String {
+        val origExt = track.container.trim().lowercase()
+        val cachedExt = track.cachedPath
+            ?.substringAfterLast('/')
+            ?.substringAfterLast('.', "")
+            ?.trim()
+            ?.lowercase()
+            .orEmpty()
+        val rawTag = track.cachedCodec.trim().lowercase()
+
+        if (rawTag == "original") {
+            val fmt = (cachedExt.ifBlank { origExt }).uppercase().ifBlank { "AUDIO" }
+            return "$fmt (Original)"
+        }
+
+        if (rawTag.isNotBlank()) {
+            val codecPart = rawTag.substringBefore(':')
+            val bitratePart = rawTag.substringAfter(':', "").takeIf { it.isNotBlank() }
+            val codecDisplay = when (codecPart) {
+                "opus" -> "OPUS"
+                "aac" -> "AAC/M4A"
+                "mp3" -> "MP3"
+                else -> codecPart.uppercase()
+            }
+            val bitrateSuffix = if (bitratePart != null) " ${bitratePart}k" else ""
+            val sameFormat = origExt == codecPart || (codecPart == "aac" && (origExt == "m4a" || origExt == "aac"))
+            return when {
+                origExt.isNotBlank() && !sameFormat -> "$codecDisplay$bitrateSuffix (from ${origExt.uppercase()})"
+                else -> "$codecDisplay$bitrateSuffix (transcoded)"
+            }
+        }
+
+        // Legacy rows cached prior to cached_codec tracking: infer from actual cached extension vs original
+        if (cachedExt.isNotBlank() && origExt.isNotBlank() && cachedExt != origExt) {
+            val cachedDisplay = if (cachedExt == "m4a") "AAC/M4A" else cachedExt.uppercase()
+            return "$cachedDisplay (from ${origExt.uppercase()})"
+        }
+        if (cachedExt.isNotBlank()) {
+            if (track.cachedSize > 0L && track.sizeBytes > 0L && track.cachedSize < (track.sizeBytes * 85L) / 100L) {
+                return "${cachedExt.uppercase()} (transcoded)"
+            }
+            return "${cachedExt.uppercase()} (Original)"
+        }
+        return origExt.uppercase().ifBlank { "AUDIO" }
+    }
+}
 
 data class LibraryStats(
     val totalTracks: Int,
@@ -286,7 +353,6 @@ data class AppConfig(
     val cachePolicy: CachePolicy = CachePolicy.FOREVER,
     val maxCacheMb: Int = 4096,
     val maxCachedTracks: Int = 100,
-    val playbackStrategy: PlaybackStrategy = PlaybackStrategy.DIRECT_STREAM_PLUS_CACHE,
     val preferredCodec: String = "original",
     val preferredBitrateKbps: Int = 192,
     val precacheNextCount: Int = 2,

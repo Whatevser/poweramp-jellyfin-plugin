@@ -195,15 +195,6 @@ object SettingsSchema {
             write = { cfg, v -> cfg.copy(maxCachedTracks = (v.toIntOrNull() ?: 100).coerceIn(1, 100_000)) }
         ),
         SettingSpec(
-            propertyName = "playbackStrategy",
-            dbKey = "playback_strategy",
-            backupKey = "playbackStrategy",
-            defaultValue = PlaybackStrategy.PROGRESSIVE_BURST_CACHE.wireValue,
-            backupPolicy = BackupPolicy.INCLUDE,
-            read = { it.playbackStrategy.wireValue },
-            write = { cfg, v -> cfg.copy(playbackStrategy = PlaybackStrategy.fromWire(v)) }
-        ),
-        SettingSpec(
             propertyName = "preferredCodec",
             dbKey = "preferred_codec",
             backupKey = "preferredCodec",
@@ -228,7 +219,7 @@ object SettingsSchema {
             defaultValue = "2",
             backupPolicy = BackupPolicy.INCLUDE,
             read = { it.precacheNextCount.toString() },
-            write = { cfg, v -> cfg.copy(precacheNextCount = (v.toIntOrNull() ?: 2).coerceIn(0, 10)) }
+            write = { cfg, v -> cfg.copy(precacheNextCount = (v.toIntOrNull() ?: 2).coerceIn(0, 5)) }
         ),
         SettingSpec(
             propertyName = "autoCacheAlbumArt",

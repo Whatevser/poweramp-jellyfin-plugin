@@ -44,6 +44,9 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -81,18 +84,20 @@ import com.powerfin.bridge.cache.TrackCacheManager
 import com.powerfin.bridge.data.AppConfig
 import com.powerfin.bridge.data.CacheEvictionPreview
 import com.powerfin.bridge.data.CachePolicy
+import com.powerfin.bridge.data.CachedCodecFormatter
 import com.powerfin.bridge.data.CachedTracksSort
+import com.powerfin.bridge.data.CatalogSyncDiff
 import com.powerfin.bridge.data.CoverCacheStats
 import com.powerfin.bridge.data.HttpScheme
 import com.powerfin.bridge.data.PluginDiagnostic
 import com.powerfin.bridge.data.PluginHealthState
-import com.powerfin.bridge.data.PlaybackStrategy
 import com.powerfin.bridge.data.PowerfinDatabase
 import com.powerfin.bridge.data.ServerMode
 import com.powerfin.bridge.data.ServerUrlHelper
 import com.powerfin.bridge.data.SettingsBackupCodec
 import com.powerfin.bridge.data.TrackEntity
 import com.powerfin.bridge.network.JellyfinApiClient
+import com.powerfin.bridge.oem.OemBatterySettingsHelper
 import com.powerfin.bridge.provider.PowerampScannerHelper
 import com.powerfin.bridge.workers.CoverArtCacheWorker
 import com.powerfin.bridge.workers.FullLibraryCacheWorker
@@ -223,6 +228,16 @@ private fun PowerfinScreen() {
 
     var statusMessage by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
+    val snackbarHostState = remember { SnackbarHostState() }
+    val detectedOem = remember { OemBatterySettingsHelper.detectCurrentOem() }
+
+    fun showNotice(message: String) {
+        statusMessage = message
+        scope.launch {
+            snackbarHostState.currentSnackbarData?.dismiss()
+            snackbarHostState.showSnackbar(message = message, duration = SnackbarDuration.Short)
+        }
+    }
 
     val powerManager = remember { context.getSystemService(PowerManager::class.java) }
     var batteryExempt by remember {
@@ -399,10 +414,10 @@ private fun PowerfinScreen() {
                 jellyfinRescanProgress = null
                 jellyfinRescanLabel = "Jellyfin scan finished — syncing new files into Powerfin..."
 
-                val (beforeCount, afterCount, outcome) = withContext(Dispatchers.IO) {
-                    val before = db.getStats().totalTracks
+                val (syncDiff, outcome) = withContext(Dispatchers.IO) {
+                    var capturedDiff = CatalogSyncDiff(0, 0, 0, db.getStats().totalTracks)
                     val syncOutcome = api.syncLibrary(current, forceFull = true) { tracks, replaceAll, deleted ->
-                        db.upsertTracksPreservingCache(tracks, replaceAll, deleted)
+                        capturedDiff = db.upsertTracksPreservingCache(tracks, replaceAll, deleted)
                     }
                     db.saveConfig(
                         current.copy(
@@ -415,24 +430,16 @@ private fun PowerfinScreen() {
                     if (current.autoCacheAlbumArt) {
                         CoverArtCacheWorker.enqueue(context)
                     }
-                    val after = db.getStats().totalTracks
-                    Triple(before, after, syncOutcome)
+                    capturedDiff to syncOutcome
                 }
 
                 outcome.pluginDiagnostic?.let { pluginDiag = it }
                 notifyProviderChanged(forceRescan = true, cause = "jellyfin_rescan_sync")
-
-                val diff = afterCount - beforeCount
-                val diffSummary = when {
-                    diff > 0 -> "+$diff new track${if (diff == 1) "" else "s"} ($afterCount total)"
-                    diff < 0 -> "${-diff} track${if (diff == -1) "" else "s"} removed ($afterCount total)"
-                    else -> "$afterCount tracks up to date"
-                }
-                statusMessage = "Jellyfin rescanned '$targetLabel' — $diffSummary."
+                showNotice("Jellyfin rescanned '$targetLabel': ${syncDiff.formatSummary()}.")
             } catch (_: CancellationException) {
-                statusMessage = "Stopped waiting for Jellyfin scan (scan continues on server; tap Sync Now when finished)."
+                showNotice("Stopped waiting for Jellyfin scan (scan continues on server; tap Sync Now when finished).")
             } catch (ex: Exception) {
-                statusMessage = ex.message ?: "Jellyfin rescan failed."
+                showNotice(ex.message ?: "Jellyfin rescan failed.")
             } finally {
                 jellyfinRescanning = false
                 jellyfinRescanLabel = ""
@@ -693,10 +700,6 @@ private fun PowerfinScreen() {
                     statusMessage = "Removed '${track.title}' from offline cache."
                 }
             },
-            onRescanPoweramp = {
-                notifyProviderChanged(forceRescan = true, cause = "user_rescan_cached")
-                statusMessage = "Requested Poweramp rescan for cached tracks."
-            },
             onBack = { showCachedTracksScreen = false }
         )
         return
@@ -707,7 +710,8 @@ private fun PowerfinScreen() {
             TopAppBar(
                 title = { Text("Powerfin v${BuildConfig.VERSION_NAME}", fontWeight = FontWeight.SemiBold) }
             )
-        }
+        },
+        snackbarHost = { SnackbarHost(hostState = snackbarHostState) }
     ) { innerPadding ->
         Column(
             modifier = Modifier
@@ -1003,8 +1007,9 @@ private fun PowerfinScreen() {
                                                 )
                                                 db.saveConfig(next)
                                                 LibrarySyncWorker.schedulePeriodic(context)
+                                                var syncDiff = CatalogSyncDiff(0, 0, 0, 0)
                                                 val sync = api.syncLibrary(next, forceFull = true) { tracks, replaceAll, deleted ->
-                                                    db.upsertTracksPreservingCache(tracks, replaceAll, deleted)
+                                                    syncDiff = db.upsertTracksPreservingCache(tracks, replaceAll, deleted)
                                                 }
                                                 val finalDiag = sync.pluginDiagnostic ?: auth.pluginDiagnostic
                                                 db.saveConfig(
@@ -1018,21 +1023,21 @@ private fun PowerfinScreen() {
                                                 if (next.autoCacheAlbumArt) {
                                                     CoverArtCacheWorker.enqueue(context)
                                                 }
-                                                sync to finalDiag
+                                                Triple(sync, finalDiag, syncDiff)
                                             }
                                         }
                                         busy = false
                                         notifyProviderChanged(forceRescan = true, cause = "signin_sync")
                                         refreshState()
                                         result.fold(
-                                            onSuccess = { (sync, diag) ->
+                                            onSuccess = { (sync, diag, syncDiff) ->
                                                 pluginDiag = diag
                                                 showServerSpoiler = false
                                                 val mode = if (sync.usedPlugin) "Powerfin Plugin" else "Standard Jellyfin API"
-                                                statusMessage = "Synced ${sync.tracksSynced} tracks via $mode."
+                                                showNotice("Synced via $mode: ${syncDiff.formatSummary()}.")
                                             },
                                             onFailure = { err ->
-                                                statusMessage = "Connection failed: ${err.message}"
+                                                showNotice("Connection failed: ${err.message}")
                                             }
                                         )
                                     }
@@ -1076,8 +1081,9 @@ private fun PowerfinScreen() {
                                             runCatching {
                                                 val current = buildDraftConfig(db.loadConfig())
                                                 db.saveConfig(current)
+                                                var syncDiff = CatalogSyncDiff(0, 0, 0, db.getStats().totalTracks)
                                                 val outcome = api.syncLibrary(current, forceFull = false) { tracks, replaceAll, deleted ->
-                                                    db.upsertTracksPreservingCache(tracks, replaceAll, deleted)
+                                                    syncDiff = db.upsertTracksPreservingCache(tracks, replaceAll, deleted)
                                                 }
                                                 db.saveConfig(
                                                     current.copy(
@@ -1090,19 +1096,19 @@ private fun PowerfinScreen() {
                                                 if (current.autoCacheAlbumArt) {
                                                     CoverArtCacheWorker.enqueue(context)
                                                 }
-                                                outcome
+                                                outcome to syncDiff
                                             }
                                         }
                                         busy = false
                                         notifyProviderChanged(forceRescan = true, cause = "manual_sync")
                                         refreshState()
                                         res.fold(
-                                            onSuccess = { outcome ->
+                                            onSuccess = { (outcome, syncDiff) ->
                                                 outcome.pluginDiagnostic?.let { pluginDiag = it }
-                                                statusMessage = "Updated ${outcome.tracksSynced} tracks (${outcome.deletedCount} removed)."
+                                                showNotice("Sync complete: ${syncDiff.formatSummary()}.")
                                             },
                                             onFailure = { err ->
-                                                statusMessage = "Sync error: ${err.message}"
+                                                showNotice("Sync error: ${err.message}")
                                             }
                                         )
                                     }
@@ -1568,28 +1574,29 @@ private fun PowerfinScreen() {
 
                     HorizontalDivider()
 
-                    Text("Uncached Playback Strategy", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        PlaybackStrategy.entries.forEach { strat ->
+                    Text("Pre-Cache Next Tracks (Lookahead)", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        listOf(0 to "Off", 1 to "1", 2 to "2", 3 to "3", 5 to "5").forEach { (count, label) ->
                             FilterChip(
-                                selected = config.playbackStrategy == strat,
+                                selected = config.precacheNextCount == count,
                                 onClick = {
-                                    if (strat != config.playbackStrategy) {
-                                        db.saveConfig(config.copy(playbackStrategy = strat))
-                                        notifyProviderChanged(forceRescan = true, cause = "playback_strategy_changed")
+                                    if (config.precacheNextCount != count) {
+                                        db.saveConfig(config.copy(precacheNextCount = count))
                                         refreshState()
-                                        statusMessage = "Switched playback strategy to ${strat.label}. Rescanning Poweramp."
                                     }
                                 },
-                                label = { Text(strat.label) }
+                                label = { Text(label) }
                             )
                         }
                     }
                     Text(
-                        text = if (config.playbackStrategy == PlaybackStrategy.DIRECT_STREAM_PLUS_CACHE) {
-                            "Streams live transcodes immediately through Powerfin's local bridge — works with Forward & Reverse Proxies, caches in 1x data, and plays cached tracks 100% offline."
+                        text = if (config.precacheNextCount == 0) {
+                            "Disabled — only caches songs you actively play."
                         } else {
-                            "Legacy FUSE ProxyFD mode waits for exact transcoded size before starting playback. Switch to Live Stream + Cache for instant live transcoding (proxy-safe)."
+                            "Automatically caches the next ${config.precacheNextCount} track${if (config.precacheNextCount == 1) "" else "s"} in the current album while listening."
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1770,12 +1777,22 @@ private fun PowerfinScreen() {
                             enabled = config.isConfigured,
                             onClick = {
                                 notifyProviderChanged(forceRescan = true, cause = "manual_poweramp_rescan")
-                                statusMessage = "Sent targeted provider rescan request to Poweramp."
+                                showNotice("Sent targeted provider rescan request to Poweramp.")
                             },
                             modifier = Modifier.weight(1f)
                         ) {
                             Text("Rescan Poweramp")
                         }
+                    }
+                    // Experimental isolated OEM power menu shortcut (see oem/OemBatterySettingsHelper.kt)
+                    OutlinedButton(
+                        onClick = {
+                            val result = OemBatterySettingsHelper.openAppPowerSettings(context)
+                            showNotice(result.message)
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("${detectedOem.displayName} Power Menu (Beta)")
                     }
                     OutlinedButton(
                         onClick = {
@@ -1806,7 +1823,6 @@ private fun CachedTracksScreen(
     sort: CachedTracksSort,
     onSortChange: (CachedTracksSort) -> Unit,
     onRemoveTrack: (TrackEntity) -> Unit,
-    onRescanPoweramp: () -> Unit,
     onBack: () -> Unit
 ) {
     Scaffold(
@@ -1816,11 +1832,6 @@ private fun CachedTracksScreen(
                 navigationIcon = {
                     TextButton(onClick = onBack) {
                         Text("Back")
-                    }
-                },
-                actions = {
-                    TextButton(onClick = onRescanPoweramp) {
-                        Text("Rescan PA")
                     }
                 }
             )
@@ -1894,7 +1905,7 @@ private fun CachedTracksScreen(
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                     Text(
-                                        text = "${formatBytes(track.cachedSize.takeIf { it > 0L } ?: track.sizeBytes)} · ${formatRelativeTime(track.lastAccessedMs)}",
+                                        text = "${formatBytes(track.cachedSize.takeIf { it > 0L } ?: track.sizeBytes)} · ${CachedCodecFormatter.format(track)} · ${formatRelativeTime(track.lastAccessedMs)}",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.primary
                                     )

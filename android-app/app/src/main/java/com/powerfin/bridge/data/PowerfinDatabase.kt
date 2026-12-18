@@ -62,6 +62,7 @@ class PowerfinDatabase private constructor(context: Context) :
                 is_cached INTEGER NOT NULL DEFAULT 0,
                 cached_path TEXT,
                 cached_size INTEGER NOT NULL DEFAULT 0,
+                cached_codec TEXT NOT NULL DEFAULT '',
                 last_accessed_ms INTEGER NOT NULL DEFAULT 0
             )
             """.trimIndent()
@@ -78,6 +79,9 @@ class PowerfinDatabase private constructor(context: Context) :
         if (oldVersion < 2) {
             // Reclaim any legacy v1.0 waveform BLOBs cleanly without disturbing cached tracks or settings.
             runCatching { db.execSQL("UPDATE tracks SET waveform = NULL") }
+        }
+        if (oldVersion < 3) {
+            runCatching { db.execSQL("ALTER TABLE tracks ADD COLUMN cached_codec TEXT NOT NULL DEFAULT ''") }
         }
     }
 
@@ -195,40 +199,100 @@ class PowerfinDatabase private constructor(context: Context) :
 
     // --- Track Catalog ---
 
-    fun upsertTracksPreservingCache(tracks: List<TrackEntity>, replaceFullCatalog: Boolean, deletedIds: List<String> = emptyList()) {
+    private data class ExistingTrackSnapshot(
+        val isCached: Boolean,
+        val cachedPath: String?,
+        val cachedSize: Long,
+        val cachedCodec: String,
+        val lyrics: String?,
+        val lastAccessedMs: Long,
+        val fingerprint: String
+    )
+
+    fun upsertTracksPreservingCache(
+        tracks: List<TrackEntity>,
+        replaceFullCatalog: Boolean,
+        deletedIds: List<String> = emptyList()
+    ): CatalogSyncDiff {
         val db = writableDatabase
+        var addedCount = 0
+        var updatedCount = 0
+        var deletedCount = 0
+
         db.beginTransaction()
         try {
-            val existingCache = HashMap<String, Triple<Boolean, String?, Long>>()
-            val existingAccess = HashMap<String, Long>()
-            val existingLyrics = HashMap<String, String?>()
-            db.rawQuery("SELECT id, is_cached, cached_path, cached_size, lyrics, last_accessed_ms FROM tracks", null).use { c ->
+            val existing = HashMap<String, ExistingTrackSnapshot>()
+            db.rawQuery(
+                """
+                SELECT id, is_cached, cached_path, cached_size, cached_codec, lyrics, last_accessed_ms,
+                       title, artist, album_artist, album, album_id, track_number, disc_number,
+                       duration_ms, size_bytes, is_favorite, modified_ms
+                FROM tracks
+                """.trimIndent(),
+                null
+            ).use { c ->
                 while (c.moveToNext()) {
                     val id = c.getString(0)
-                    existingCache[id] = Triple(c.getInt(1) == 1, c.getString(2), c.getLong(3))
-                    existingLyrics[id] = c.getString(4)
-                    existingAccess[id] = c.getLong(5)
+                    val fp = buildTrackFingerprint(
+                        title = c.getString(7),
+                        artist = c.getString(8),
+                        albumArtist = c.getString(9),
+                        album = c.getString(10),
+                        albumId = c.getString(11),
+                        trackNumber = c.getInt(12),
+                        discNumber = c.getInt(13),
+                        durationMs = c.getLong(14),
+                        sizeBytes = c.getLong(15),
+                        isFavorite = c.getInt(16) == 1,
+                        modifiedMs = c.getLong(17)
+                    )
+                    existing[id] = ExistingTrackSnapshot(
+                        isCached = c.getInt(1) == 1,
+                        cachedPath = c.getString(2),
+                        cachedSize = c.getLong(3),
+                        cachedCodec = c.getString(4).orEmpty(),
+                        lyrics = c.getString(5),
+                        lastAccessedMs = c.getLong(6),
+                        fingerprint = fp
+                    )
                 }
             }
 
             if (replaceFullCatalog) {
                 val incomingIds = tracks.mapTo(HashSet()) { it.id }
-                for (existingId in existingCache.keys) {
+                for (existingId in existing.keys) {
                     if (existingId !in incomingIds) {
-                        db.delete("tracks", "id = ?", arrayOf(existingId))
+                        deletedCount += db.delete("tracks", "id = ?", arrayOf(existingId))
                     }
                 }
             } else {
                 for (delId in deletedIds) {
-                    db.delete("tracks", "id = ?", arrayOf(delId))
+                    deletedCount += db.delete("tracks", "id = ?", arrayOf(delId))
                 }
             }
 
             val cv = ContentValues()
             for (t in tracks) {
-                val prevCache = existingCache[t.id]
-                val prevLyrics = existingLyrics[t.id]
-                val prevAccess = existingAccess[t.id] ?: 0L
+                val prev = existing[t.id]
+                val incomingFp = buildTrackFingerprint(
+                    title = t.title,
+                    artist = t.artist,
+                    albumArtist = t.albumArtist,
+                    album = t.album,
+                    albumId = t.albumId,
+                    trackNumber = t.trackNumber,
+                    discNumber = t.discNumber,
+                    durationMs = t.durationMs,
+                    sizeBytes = t.sizeBytes,
+                    isFavorite = t.isFavorite,
+                    modifiedMs = t.modifiedMs
+                )
+                if (prev == null) {
+                    addedCount++
+                } else if (prev.fingerprint != incomingFp) {
+                    updatedCount++
+                }
+
                 cv.clear()
                 cv.put("id", t.id)
                 cv.put("title", t.title)
@@ -250,22 +314,45 @@ class PowerfinDatabase private constructor(context: Context) :
                 cv.put("play_count", t.playCount)
                 cv.put("has_cover", if (t.hasCover) 1 else 0)
                 cv.put("has_lyrics", if (t.hasLyrics) 1 else 0)
-                val lyricsVal = t.lyrics ?: prevLyrics
+                val lyricsVal = t.lyrics ?: prev?.lyrics
                 if (lyricsVal != null) cv.put("lyrics", lyricsVal) else cv.putNull("lyrics")
                 cv.put("modified_ms", t.modifiedMs)
-                cv.put("is_cached", if (prevCache?.first == true) 1 else 0)
-                if (prevCache?.second != null) cv.put("cached_path", prevCache.second) else cv.putNull("cached_path")
-                cv.put("cached_size", prevCache?.third ?: 0L)
+                cv.put("is_cached", if (prev?.isCached == true) 1 else 0)
+                if (prev?.cachedPath != null) cv.put("cached_path", prev.cachedPath) else cv.putNull("cached_path")
+                cv.put("cached_size", prev?.cachedSize ?: 0L)
+                cv.put("cached_codec", prev?.cachedCodec.orEmpty())
+                val prevAccess = prev?.lastAccessedMs ?: 0L
                 cv.put("last_accessed_ms", if (prevAccess > 0L) prevAccess else System.currentTimeMillis())
 
                 db.insertWithOnConflict("tracks", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
             }
 
             db.setTransactionSuccessful()
+            val finalTotal = (existing.size - deletedCount + addedCount).coerceAtLeast(0)
+            return CatalogSyncDiff(
+                added = addedCount,
+                updated = updatedCount,
+                deleted = deletedCount,
+                total = finalTotal
+            )
         } finally {
             db.endTransaction()
         }
     }
+
+    private fun buildTrackFingerprint(
+        title: String,
+        artist: String,
+        albumArtist: String,
+        album: String,
+        albumId: String,
+        trackNumber: Int,
+        discNumber: Int,
+        durationMs: Long,
+        sizeBytes: Long,
+        isFavorite: Boolean,
+        modifiedMs: Long
+    ): String = "$title|$artist|$albumArtist|$album|$albumId|$trackNumber|$discNumber|$durationMs|$sizeBytes|$isFavorite|$modifiedMs"
 
     fun getTrackById(id: String): TrackEntity? {
         readableDatabase.rawQuery("SELECT * FROM tracks WHERE id = ? LIMIT 1", arrayOf(id)).use { c ->
@@ -416,12 +503,13 @@ class PowerfinDatabase private constructor(context: Context) :
         return list
     }
 
-    fun markTrackCached(id: String, path: String, sizeBytes: Long) {
+    fun markTrackCached(id: String, path: String, sizeBytes: Long, cachedCodec: String = "") {
         val now = System.currentTimeMillis()
         val cv = ContentValues().apply {
             put("is_cached", 1)
             put("cached_path", path)
             put("cached_size", sizeBytes)
+            put("cached_codec", cachedCodec)
             put("last_accessed_ms", now)
         }
         writableDatabase.update("tracks", cv, "id = ?", arrayOf(id))
@@ -434,6 +522,7 @@ class PowerfinDatabase private constructor(context: Context) :
             put("is_cached", 0)
             putNull("cached_path")
             put("cached_size", 0L)
+            put("cached_codec", "")
         }
         writableDatabase.update("tracks", cv, "id = ?", arrayOf(id))
         putSetting(KEY_CACHE_STATE_MODIFIED_MS, now.toString())
@@ -461,6 +550,7 @@ class PowerfinDatabase private constructor(context: Context) :
             put("is_cached", 0)
             putNull("cached_path")
             put("cached_size", 0L)
+            put("cached_codec", "")
         }
         writableDatabase.update("tracks", cv, "is_cached = 1", null)
         putSetting(KEY_CACHE_STATE_MODIFIED_MS, now.toString())
@@ -523,12 +613,13 @@ class PowerfinDatabase private constructor(context: Context) :
         isCached = getInt(getColumnIndexOrThrow("is_cached")) == 1,
         cachedPath = getString(getColumnIndexOrThrow("cached_path")),
         cachedSize = getLong(getColumnIndexOrThrow("cached_size")),
+        cachedCodec = getColumnIndex("cached_codec").let { if (it >= 0) getString(it).orEmpty() else "" },
         lastAccessedMs = getLong(getColumnIndexOrThrow("last_accessed_ms"))
     )
 
     companion object {
         private const val DB_NAME = "powerfin_catalog.db"
-        private const val DB_VERSION = 2
+        private const val DB_VERSION = 3
         private const val KEY_CACHE_STATE_MODIFIED_MS = "runtime_cache_state_modified_ms"
 
         @Volatile

@@ -216,6 +216,8 @@ class LocalCachedAudioServer(
                     ?.trim()
                     ?.takeIf { it.isNotBlank() }
                     ?: resolveExpectedMimeType(config, track)
+                val streamHeader = resp.header("X-Powerfin-Stream")
+                val cachedCodec = TrackCacheManager.resolveCachedCodecTag(config, streamHeader)
                 val contentRange = resp.header("Content-Range")
                 val contentLength = body.contentLength()
                 val isChunkedLive = contentLength < 0L
@@ -309,7 +311,7 @@ class LocalCachedAudioServer(
                 val completeLenOk = contentLength < 0L || bytesRelayed == contentLength
                 val candidate = partFile
                 if (shouldCache && reachedEof && !clientDisconnected && bytesRelayed > 0L && completeLenOk && candidate != null) {
-                    committed = cacheManager.commitStreamedAudioFile(config, track, candidate, upstreamMime)
+                    committed = cacheManager.commitStreamedAudioFile(config, track, candidate, upstreamMime, cachedCodec)
                 }
             }
         } catch (_: Exception) {
