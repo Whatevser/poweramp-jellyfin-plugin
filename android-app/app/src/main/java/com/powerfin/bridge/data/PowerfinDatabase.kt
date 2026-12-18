@@ -313,7 +313,12 @@ class PowerfinDatabase private constructor(context: Context) :
     fun getAllAlbumsWithLastModified(): List<AlbumSummary> {
         val list = ArrayList<AlbumSummary>()
         readableDatabase.rawQuery(
-            "SELECT album_id, album, album_artist, COALESCE(MAX(modified_ms), 0) FROM tracks GROUP BY album_id ORDER BY album COLLATE NOCASE ASC",
+            """
+            SELECT album_id, album, MIN(album_artist), COALESCE(MAX(modified_ms), 0)
+            FROM tracks
+            GROUP BY album_id
+            ORDER BY album COLLATE NOCASE ASC, album_id ASC
+            """.trimIndent(),
             null
         ).use { c ->
             while (c.moveToNext()) {
@@ -321,6 +326,23 @@ class PowerfinDatabase private constructor(context: Context) :
             }
         }
         return list
+    }
+
+    fun getAlbumSummary(albumId: String): AlbumSummary? {
+        readableDatabase.rawQuery(
+            """
+            SELECT album_id, album, MIN(album_artist), COALESCE(MAX(modified_ms), 0)
+            FROM tracks
+            WHERE album_id = ?
+            GROUP BY album_id
+            LIMIT 1
+            """.trimIndent(),
+            arrayOf(albumId)
+        ).use { c ->
+            return if (c.moveToFirst()) {
+                AlbumSummary(c.getString(0), c.getString(1), c.getString(2), c.getLong(3))
+            } else null
+        }
     }
 
     fun hasAnyCachedTracks(): Boolean {

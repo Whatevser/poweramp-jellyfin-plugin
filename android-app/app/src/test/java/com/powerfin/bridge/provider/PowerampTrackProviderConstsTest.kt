@@ -69,10 +69,12 @@ class PowerampTrackProviderConstsTest {
         // Folder display names must never contain unescaped path separators
         val artistSeg = PowerfinCanonicalPaths.artistDisplayNameFor(track.albumArtist)
         val albumSeg = PowerfinCanonicalPaths.albumDisplayNameFor(track.album)
+        val albumFolderSeg = PowerfinCanonicalPaths.albumFolderDisplayNameFor(track.album, track.albumArtist)
         assertEquals("AC／DC", artistSeg)
         assertEquals("Back／In_Black", albumSeg)
-        assertFalse(albumSeg.contains('/'))
-        assertFalse(albumSeg.contains('\\'))
+        assertEquals("Back／In_Black — AC／DC", albumFolderSeg)
+        assertFalse(albumFolderSeg.contains('/'))
+        assertFalse(albumFolderSeg.contains('\\'))
 
         val m3u8 = PowerfinCanonicalPaths.buildM3u8PlaylistContent(listOf(track))
         assertTrue(m3u8.startsWith("#EXTM3U"))
