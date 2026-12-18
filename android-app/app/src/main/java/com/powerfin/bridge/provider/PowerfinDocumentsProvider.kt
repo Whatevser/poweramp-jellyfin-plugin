@@ -26,6 +26,7 @@ import com.powerfin.bridge.network.JellyfinApiClient
 import com.powerfin.bridge.workers.TrackDownloadWorker
 import java.io.File
 import java.io.FileNotFoundException
+import java.net.URLEncoder
 
 /**
  * Android DocumentsProvider + Official Poweramp Track Provider running in an isolated :provider process.
@@ -46,6 +47,12 @@ class PowerfinDocumentsProvider : DocumentsProvider() {
     private lateinit var cacheManager: TrackCacheManager
     private lateinit var localAudioServer: LocalCachedAudioServer
     private val api = JellyfinApiClient()
+    private val appUpdatedMs: Long by lazy {
+        val ctx = context ?: return@lazy 0L
+        runCatching {
+            ctx.packageManager.getPackageInfo(ctx.packageName, 0).lastUpdateTime
+        }.getOrDefault(0L)
+    }
 
     override fun onCreate(): Boolean {
         val ctx = context ?: return false
@@ -103,7 +110,7 @@ class PowerfinDocumentsProvider : DocumentsProvider() {
                     cursor, cols, DOC_CACHED_PLAYLIST, CACHED_PLAYLIST_DISPLAY_NAME, cacheTs
                 )
                 documentId == DOC_FAVORITES_PLAYLIST -> addPlaylistRow(
-                    cursor, cols, DOC_FAVORITES_PLAYLIST, FAVORITES_PLAYLIST_DISPLAY_NAME, catalogTs
+                    cursor, cols, DOC_FAVORITES_PLAYLIST, FAVORITES_PLAYLIST_DISPLAY_NAME, maxOf(catalogTs, appUpdatedMs)
                 )
                 documentId.startsWith(PREFIX_ARTIST) -> {
                     val artist = Uri.decode(documentId.removePrefix(PREFIX_ARTIST))
@@ -170,7 +177,7 @@ class PowerfinDocumentsProvider : DocumentsProvider() {
                         addPlaylistRow(cursor, cols, DOC_CACHED_PLAYLIST, CACHED_PLAYLIST_DISPLAY_NAME, cacheTs)
                     }
                     if (db.hasAnyFavoriteTracks()) {
-                        addPlaylistRow(cursor, cols, DOC_FAVORITES_PLAYLIST, FAVORITES_PLAYLIST_DISPLAY_NAME, catalogTs)
+                        addPlaylistRow(cursor, cols, DOC_FAVORITES_PLAYLIST, FAVORITES_PLAYLIST_DISPLAY_NAME, maxOf(catalogTs, appUpdatedMs))
                     }
                 }
                 parentDocumentId == DOC_LIBRARY -> {
@@ -249,9 +256,15 @@ class PowerfinDocumentsProvider : DocumentsProvider() {
     private fun openPlaylistDocument(fileName: String, tracks: List<TrackEntity>): ParcelFileDescriptor {
         val ctx = context ?: throw FileNotFoundException("Context unavailable")
         val content = PowerfinCanonicalPaths.buildM3u8PlaylistContent(tracks)
-        val playlistFile = File(ctx.filesDir, fileName)
-        playlistFile.writeText(content, Charsets.UTF_8)
-        return ParcelFileDescriptor.open(playlistFile, ParcelFileDescriptor.MODE_READ_ONLY)
+        val dir = File(ctx.cacheDir, "playlists").apply { mkdirs() }
+        val tmpFile = File.createTempFile(fileName.substringBeforeLast('.') + "_", ".m3u8", dir)
+        return try {
+            tmpFile.writeText(content, Charsets.UTF_8)
+            ParcelFileDescriptor.open(tmpFile, ParcelFileDescriptor.MODE_READ_ONLY)
+        } finally {
+            // Unlink after opening so parallel Poweramp scanner threads never collide on a shared file.
+            tmpFile.delete()
+        }
     }
 
     override fun openDocumentThumbnail(
@@ -399,7 +412,7 @@ class PowerfinDocumentsProvider : DocumentsProvider() {
         config.lastSyncEpochMs.takeIf { it > 0L } ?: FALLBACK_EPOCH_MS
 
     private fun stableCacheTimestamp(config: AppConfig): Long =
-        maxOf(db.getCacheStateModifiedMs(), stableCatalogTimestamp(config))
+        maxOf(db.getCacheStateModifiedMs(), stableCatalogTimestamp(config), appUpdatedMs)
 
     private fun addDirectoryRow(
         cursor: MatrixCursor,
@@ -442,7 +455,6 @@ class PowerfinDocumentsProvider : DocumentsProvider() {
                 Document.COLUMN_DISPLAY_NAME -> row.add(displayName)
                 Document.COLUMN_MIME_TYPE -> row.add("audio/mpegurl")
                 Document.COLUMN_FLAGS -> row.add(0)
-                Document.COLUMN_SIZE -> row.add(0L)
                 Document.COLUMN_LAST_MODIFIED -> row.add(lastModifiedMs)
                 else -> row.add(null)
             }
@@ -609,19 +621,23 @@ internal object PowerfinCanonicalPaths {
     }
 
     /**
-     * Canonical relative path matching the exact `COLUMN_DISPLAY_NAME` chain under `root`,
-     * allowing Poweramp to resolve `.m3u8` entries via `parent_folder/file_name.ext` back to
-     * the single canonical track row with zero duplicate files.
+     * Poweramp stores every provider track under tree `root` with internal path
+     * `@<authority>/root/<encoded track docId>` (e.g. `@com.powerfin.bridge.documents/root/track%3A<id>`)
+     * and resolves `.m3u8` entries relative to `@<authority>/root/`.
+     * Emitting the percent-encoded track documentId (`track%3A<id>`) resolves cleanly to the
+     * canonical track row with full metadata, artwork, play counts, and offline playback.
      */
-    fun playlistRelativePathFor(track: TrackEntity): String =
-        "$LIBRARY_DIR_NAME/${artistDisplayNameFor(track.albumArtist)}/${albumDisplayNameFor(track.album)}/${displayFileNameFor(track)}"
+    fun playlistEntryPathFor(track: TrackEntity): String {
+        val docId = "${PowerfinDocumentsProvider.PREFIX_TRACK}${track.id}"
+        return URLEncoder.encode(docId, "UTF-8").replace("+", "%20").replace("%7E", "~")
+    }
 
     fun buildM3u8PlaylistContent(tracks: List<TrackEntity>): String = buildString {
         appendLine("#EXTM3U")
         for (track in tracks) {
             val durationSec = (track.durationMs / 1000L).coerceAtLeast(0L)
             appendLine("#EXTINF:$durationSec,${track.artist} - ${track.title}")
-            appendLine(playlistRelativePathFor(track))
+            appendLine(playlistEntryPathFor(track))
         }
     }
 }

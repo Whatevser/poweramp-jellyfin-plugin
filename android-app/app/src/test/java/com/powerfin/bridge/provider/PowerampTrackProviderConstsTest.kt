@@ -63,20 +63,21 @@ class PowerampTrackProviderConstsTest {
             isCached = true
         )
 
-        val relPath = PowerfinCanonicalPaths.playlistRelativePathFor(track)
-        assertEquals(
-            "Library/AC／DC/Back／In_Black/06 - Back in Black.mp3",
-            relPath
-        )
-        // Last parent folder segment must never contain unescaped path separators
+        val entryPath = PowerfinCanonicalPaths.playlistEntryPathFor(track)
+        assertEquals("track%3Aabc123", entryPath)
+
+        // Folder display names must never contain unescaped path separators
+        val artistSeg = PowerfinCanonicalPaths.artistDisplayNameFor(track.albumArtist)
         val albumSeg = PowerfinCanonicalPaths.albumDisplayNameFor(track.album)
+        assertEquals("AC／DC", artistSeg)
+        assertEquals("Back／In_Black", albumSeg)
         assertFalse(albumSeg.contains('/'))
         assertFalse(albumSeg.contains('\\'))
 
         val m3u8 = PowerfinCanonicalPaths.buildM3u8PlaylistContent(listOf(track))
         assertTrue(m3u8.startsWith("#EXTM3U"))
         assertTrue(m3u8.contains("#EXTINF:255,AC/DC - Back in Black"))
-        assertTrue(m3u8.contains(relPath))
+        assertTrue(m3u8.lines().contains("track%3Aabc123"))
         // Track title inside playlist must remain completely unmutated (no [Cached] badge)
         assertFalse(m3u8.contains("[Cached]"))
     }
