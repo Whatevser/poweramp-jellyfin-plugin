@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <title>Powerfin Bridge</title>
+</head>
+<body>
+    <div id="PowerfinConfigPage" data-role="page" class="page type-interior pluginConfigurationPage" data-require="emby-input,emby-button,emby-select,emby-checkbox">
+        <div data-role="content">
+            <div class="content-primary">
+                <form id="PowerfinConfigForm">
+                    <div class="sectionTitleContainer flex align-items-center">
+                        <h2 class="sectionTitle">Powerfin Bridge Settings</h2>
+                    </div>
+                    <p class="fieldDescription">
+                        Enhances the Powerfin Android Track Provider add-on with sub-second delta sync,
+                        precomputed Poweramp waveforms, and deterministic byte-range cached streaming.
+                    </p>
+
+                    <div class="checkboxContainer checkboxContainer-withDescription">
+                        <label class="emby-checkbox-label">
+                            <input id="EnableWaveformExtraction" type="checkbox" is="emby-checkbox" />
+                            <span>Enable Poweramp Waveform Extraction</span>
+                        </label>
+                        <div class="fieldDescription">
+                            Precomputes 100-bar amplitude seekbars so Poweramp renders waveforms before songs are cached locally.
+                        </div>
+                    </div>
+
+                    <div class="checkboxContainer checkboxContainer-withDescription">
+                        <label class="emby-checkbox-label">
+                            <input id="EnableTranscodeCache" type="checkbox" is="emby-checkbox" />
+                            <span>Enable Deterministic Transcode Cache</span>
+                        </label>
+                        <div class="fieldDescription">
+                            Allows mobile clients to request compact Opus/AAC/MP3 twins cached once on disk with full tags and HTTP Range seeking.
+                        </div>
+                    </div>
+
+                    <div class="selectContainer">
+                        <label class="selectLabel" for="DefaultTranscodeCodec">Default Transcode Codec</label>
+                        <select is="emby-select" id="DefaultTranscodeCodec" class="emby-select-withcolor emby-select">
+                            <option value="opus">Opus (.opus — recommended for lossless libraries)</option>
+                            <option value="aac">AAC (.m4a)</option>
+                            <option value="mp3">MP3 (.mp3)</option>
+                        </select>
+                    </div>
+
+                    <div class="inputContainer">
+                        <label class="inputLabel inputLabelUnfocused" for="DefaultTranscodeBitrateKbps">Default Transcode Bitrate (kbps)</label>
+                        <input id="DefaultTranscodeBitrateKbps" type="number" min="64" max="320" is="emby-input" />
+                    </div>
+
+                    <div class="inputContainer">
+                        <label class="inputLabel inputLabelUnfocused" for="MaxTranscodeCacheGb">Server Transcode Cache Cap (GB, 0 = Unlimited)</label>
+                        <input id="MaxTranscodeCacheGb" type="number" min="0" max="10000" is="emby-input" />
+                    </div>
+
+                    <div class="inputContainer">
+                        <label class="inputLabel inputLabelUnfocused" for="MaxFfmpegConcurrency">Max Concurrent FFmpeg Workers</label>
+                        <input id="MaxFfmpegConcurrency" type="number" min="1" max="8" is="emby-input" />
+                    </div>
+
+                    <div class="inputContainer">
+                        <label class="inputLabel inputLabelUnfocused" for="CustomCacheDirectory">Custom Cache Directory (optional)</label>
+                        <input id="CustomCacheDirectory" type="text" is="emby-input" placeholder="Leave blank to use Jellyfin data folder" />
+                    </div>
+
+                    <div>
+                        <button is="emby-button" type="submit" class="raised button-submit block emby-button">
+                            <span>Save</span>
+                        </button>
+                    </div>
+                </form>
+            </div>
+        </div>
+
+        <script type="text/javascript">
+            var PowerfinConfig = {
+                pluginUniqueId: 'd8f62a4b-9c31-4e72-b1a8-5e2c9f01a742'
+            };
+
+            document.querySelector('#PowerfinConfigPage').addEventListener('pageshow', function () {
+                Dashboard.showLoadingMsg();
+                ApiClient.getPluginConfiguration(PowerfinConfig.pluginUniqueId).then(function (config) {
+                    document.querySelector('#EnableWaveformExtraction').checked = config.EnableWaveformExtraction;
+                    document.querySelector('#EnableTranscodeCache').checked = config.EnableTranscodeCache;
+                    document.querySelector('#DefaultTranscodeCodec').value = config.DefaultTranscodeCodec || 'opus';
+                    document.querySelector('#DefaultTranscodeBitrateKbps').value = config.DefaultTranscodeBitrateKbps || 192;
+                    document.querySelector('#MaxTranscodeCacheGb').value = config.MaxTranscodeCacheGb ?? 20;
+                    document.querySelector('#MaxFfmpegConcurrency').value = config.MaxFfmpegConcurrency || 2;
+                    document.querySelector('#CustomCacheDirectory').value = config.CustomCacheDirectory || '';
+                    Dashboard.hideLoadingMsg();
+                });
+            });
+
+            document.querySelector('#PowerfinConfigForm').addEventListener('submit', function (e) {
+                e.preventDefault();
+                Dashboard.showLoadingMsg();
+                ApiClient.getPluginConfiguration(PowerfinConfig.pluginUniqueId).then(function (config) {
+                    config.EnableWaveformExtraction = document.querySelector('#EnableWaveformExtraction').checked;
+                    config.EnableTranscodeCache = document.querySelector('#EnableTranscodeCache').checked;
+                    config.DefaultTranscodeCodec = document.querySelector('#DefaultTranscodeCodec').value;
+                    config.DefaultTranscodeBitrateKbps = parseInt(document.querySelector('#DefaultTranscodeBitrateKbps').value, 10) || 192;
+                    config.MaxTranscodeCacheGb = parseInt(document.querySelector('#MaxTranscodeCacheGb').value, 10) || 0;
+                    config.MaxFfmpegConcurrency = Math.max(1, Math.min(8, parseInt(document.querySelector('#MaxFfmpegConcurrency').value, 10) || 2));
+                    config.CustomCacheDirectory = document.querySelector('#CustomCacheDirectory').value.trim();
+
+                    ApiClient.updatePluginConfiguration(PowerfinConfig.pluginUniqueId, config).then(function (result) {
+                        Dashboard.processPluginConfigurationUpdateResult(result);
+                    });
+                });
+                return false;
+            });
+        </script>
+    </div>
+</body>
+</html>

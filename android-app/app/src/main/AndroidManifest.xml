@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <queries>
+        <package android:name="com.maxmpz.audioplayer" />
+    </queries>
+
+    <application
+        android:name=".PowerfinApp"
+        android:allowBackup="false"
+        android:icon="@drawable/ic_launcher_vector"
+        android:label="@string/app_name"
+        android:roundIcon="@drawable/ic_launcher_vector"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.Powerfin"
+        android:usesCleartextTraffic="true">
+
+        <activity
+            android:name=".ui.MainActivity"
+            android:exported="true"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!--
+            Isolated :provider process keeps memory footprint minimal so Android's LMKD
+            and cgroup freezer are far less likely to kill background Track Provider IPC.
+        -->
+        <provider
+            android:name=".provider.PowerfinDocumentsProvider"
+            android:authorities="${applicationId}.documents"
+            android:exported="true"
+            android:grantUriPermissions="true"
+            android:permission="android.permission.MANAGE_DOCUMENTS"
+            android:process=":provider">
+            <intent-filter>
+                <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
+            </intent-filter>
+            <meta-data
+                android:name="com.maxmpz.PowerampTrackProvider"
+                android:value="true" />
+        </provider>
+
+        <!-- Receives Poweramp track change events for next-track pre-caching and scrobbling -->
+        <receiver
+            android:name=".poweramp.PowerampEventReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.maxmpz.audioplayer.TRACK_CHANGED" />
+                <action android:name="com.maxmpz.audioplayer.STATUS_CHANGED" />
+            </intent-filter>
+        </receiver>
+
+    </application>
+
+</manifest>

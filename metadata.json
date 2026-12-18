@@ -1,0 +1,6 @@
+{
+  "name": "Powerfin — Jellyfin to Poweramp Bridge",
+  "description": "Complete Jellyfin 12.x server plugin, Android 12+ Poweramp Track Provider add-on with forever-caching, and GitHub Actions CI workflows.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

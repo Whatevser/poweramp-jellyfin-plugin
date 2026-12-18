@@ -1,0 +1,153 @@
+name: Build Powerfin (Jellyfin Plugin + Android APK)
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-jellyfin-plugin:
+    name: Build Jellyfin 12.x Plugin (.NET 10)
+    runs-on: ubuntu-latest
+    outputs:
+      plugin_md5: ${{ steps.package.outputs.md5 }}
+      plugin_zip: ${{ steps.package.outputs.zip_name }}
+      plugin_version: ${{ steps.package.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Restore & Build Jellyfin Plugin
+        working-directory: jellyfin-plugin
+        run: |
+          dotnet restore Jellyfin.Plugin.Powerfin.csproj
+          dotnet publish Jellyfin.Plugin.Powerfin.csproj \
+            --configuration Release \
+            --output ./publish
+
+      - name: Package Jellyfin Plugin ZIP & Checksum
+        id: package
+        working-directory: jellyfin-plugin
+        run: |
+          VERSION="1.0.0.0"
+          if [[ "${GITHUB_REF_NAME}" == v* ]]; then
+            RAW="${GITHUB_REF_NAME#v}"
+            VERSION="${RAW}.0"
+          fi
+          ZIP_NAME="Jellyfin.Plugin.Powerfin_${VERSION}.zip"
+          mkdir -p dist
+          cp publish/Jellyfin.Plugin.Powerfin.dll dist/
+          (cd dist && zip -r "../${ZIP_NAME}" .)
+          MD5=$(md5sum "${ZIP_NAME}" | awk '{print $1}')
+          echo "md5=${MD5}" >> "$GITHUB_OUTPUT"
+          echo "zip_name=${ZIP_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Built ${ZIP_NAME} (MD5: ${MD5})"
+
+      - name: Upload Jellyfin Plugin Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: jellyfin-plugin-powerfin
+          path: jellyfin-plugin/Jellyfin.Plugin.Powerfin_*.zip
+
+  build-android-app:
+    name: Build Android 12+ Poweramp Add-on APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Gradle 8.11.1 (no binary wrapper JAR required)
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Decode Optional Release Keystore
+        if: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+        run: |
+          echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 -d > "${{ runner.temp }}/release.keystore"
+          echo "ANDROID_KEYSTORE_PATH=${{ runner.temp }}/release.keystore" >> "$GITHUB_ENV"
+
+      - name: Build Debug & Release APKs
+        working-directory: android-app
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          gradle assembleDebug assembleRelease --no-daemon
+
+      - name: Upload Sideloadable Debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: powerfin-android-debug-apk
+          path: android-app/app/build/outputs/apk/debug/*.apk
+
+      - name: Upload Release APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: powerfin-android-release-apk
+          path: android-app/app/build/outputs/apk/release/*.apk
+
+  publish-release:
+    name: Publish GitHub Release & Update Jellyfin Manifest
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [ build-jellyfin-plugin, build-android-app ]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Update manifest.json with release URL and checksum
+        env:
+          PLUGIN_ZIP: ${{ needs.build-jellyfin-plugin.outputs.plugin_zip }}
+          PLUGIN_MD5: ${{ needs.build-jellyfin-plugin.outputs.plugin_md5 }}
+          PLUGIN_VER: ${{ needs.build-jellyfin-plugin.outputs.plugin_version }}
+          TAG_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          TIMESTAMP=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          SOURCE_URL="https://github.com/${REPO}/releases/download/${TAG_NAME}/${PLUGIN_ZIP}"
+          jq \
+            --arg ver "$PLUGIN_VER" \
+            --arg url "$SOURCE_URL" \
+            --arg md5 "$PLUGIN_MD5" \
+            --arg ts "$TIMESTAMP" \
+            '.[0].versions[0].version = $ver | .[0].versions[0].sourceUrl = $url | .[0].versions[0].checksum = $md5 | .[0].versions[0].timestamp = $ts' \
+            manifest.json > manifest.tmp.json && mv manifest.tmp.json manifest.json
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add manifest.json
+          git diff --cached --quiet || (git commit -m "chore: update Jellyfin manifest for ${TAG_NAME}" && git push origin HEAD:main)
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            artifacts/jellyfin-plugin-powerfin/*.zip
+            artifacts/powerfin-android-debug-apk/*.apk
+            artifacts/powerfin-android-release-apk/*.apk
