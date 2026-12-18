@@ -540,9 +540,9 @@ class TrackCacheManager(private val context: Context) {
     }
 
     companion object {
-        private val proxyThread = HandlerThread("PowerfinProxyFD").apply { start() }
-        private val proxyHandler = Handler(proxyThread.looper)
-        internal val burstExecutor: ExecutorService = Executors.newCachedThreadPool()
+        private val proxyThread: HandlerThread by lazy { HandlerThread("PowerfinProxyFD").apply { start() } }
+        private val proxyHandler: Handler by lazy { Handler(proxyThread.looper) }
+        internal val burstExecutor: ExecutorService by lazy { Executors.newCachedThreadPool() }
 
         fun resolveMimeTypeForFile(file: File, fallbackMime: String): String {
             return when (file.extension.lowercase()) {
