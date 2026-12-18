@@ -65,15 +65,7 @@ public sealed class PowerfinIndexService
 
         if (parentId.HasValue && parentId.Value != Guid.Empty)
         {
-            var parentItem = _libraryManager.GetItemById(parentId.Value);
-            if (parentItem is CollectionFolder)
-            {
-                query.TopParentIds = [parentId.Value];
-            }
-            else if (parentItem is not null)
-            {
-                query.AncestorIds = [parentId.Value];
-            }
+            query.AncestorIds = [parentId.Value];
         }
 
         var allAudio = _libraryManager.GetItemList(query);
