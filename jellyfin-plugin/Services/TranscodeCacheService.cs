@@ -205,7 +205,7 @@ public sealed class TranscodeCacheService
         }
     }
 
-    private sealed record TranscodeSpec(
+    internal sealed record TranscodeSpec(
         Guid ItemId,
         string CacheKey,
         string Codec,
