@@ -10,12 +10,12 @@ import android.provider.DocumentsContract
 import android.util.Log
 
 /**
- * Triggers Poweramp's official incremental Track Provider scanner so newly cached/evicted tracks,
- * updated [Cached] badges, and the Cached Offline folder appear promptly without overlapping scans.
+ * Triggers Poweramp's official incremental Track Provider scanner so `Cached Offline.m3u8`
+ * and newly synced Jellyfin tracks stay up to date without overlapping scans or mutating existing tracks.
  *
  * Uses trailing-edge debouncing for background cache completions so rapid multi-track precaching
- * (current track + next 2 tracks) coalesces into ONE single fast scan (~200-400ms) instead of
- * restarting Poweramp's scanner repeatedly.
+ * (current track + next 2 tracks) coalesces into ONE single fast scan (~100-200ms; Poweramp skips
+ * the unchanged `Library/` tree and only re-reads `Cached Offline.m3u8`).
  */
 object PowerampScannerHelper {
     private const val TAG = "PowerampScanner"
@@ -86,7 +86,11 @@ object PowerampScannerHelper {
         runCatching {
             appCtx.contentResolver.notifyChange(DocumentsContract.buildRootsUri(authority), null)
             appCtx.contentResolver.notifyChange(
-                DocumentsContract.buildChildDocumentsUri(authority, PowerfinDocumentsProvider.DOC_CACHED),
+                DocumentsContract.buildChildDocumentsUri(authority, PowerfinDocumentsProvider.DOC_ROOT),
+                null
+            )
+            appCtx.contentResolver.notifyChange(
+                DocumentsContract.buildDocumentUri(authority, PowerfinDocumentsProvider.DOC_CACHED_PLAYLIST),
                 null
             )
         }

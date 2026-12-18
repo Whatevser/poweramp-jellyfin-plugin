@@ -329,6 +329,12 @@ class PowerfinDatabase private constructor(context: Context) :
         }
     }
 
+    fun hasAnyFavoriteTracks(): Boolean {
+        readableDatabase.rawQuery("SELECT 1 FROM tracks WHERE is_favorite = 1 LIMIT 1", null).use { c ->
+            return c.moveToFirst()
+        }
+    }
+
     fun getTracksInAlbum(albumId: String): List<TrackEntity> {
         val list = ArrayList<TrackEntity>()
         readableDatabase.rawQuery(
@@ -400,13 +406,6 @@ class PowerfinDatabase private constructor(context: Context) :
         return now
     }
 
-    fun bumpAllCachedTracksModifiedMs() {
-        val now = System.currentTimeMillis()
-        val cv = ContentValues().apply { put("modified_ms", now) }
-        writableDatabase.update("tracks", cv, "is_cached = 1", null)
-        putSetting(KEY_CACHE_STATE_MODIFIED_MS, now.toString())
-    }
-
     fun getUncachedTrackIds(limit: Int = 10_000): List<String> {
         val list = ArrayList<String>()
         readableDatabase.rawQuery(
@@ -447,7 +446,6 @@ class PowerfinDatabase private constructor(context: Context) :
             put("cached_path", path)
             put("cached_size", sizeBytes)
             put("last_accessed_ms", now)
-            put("modified_ms", now)
         }
         writableDatabase.update("tracks", cv, "id = ?", arrayOf(id))
         putSetting(KEY_CACHE_STATE_MODIFIED_MS, now.toString())
@@ -459,7 +457,6 @@ class PowerfinDatabase private constructor(context: Context) :
             put("is_cached", 0)
             putNull("cached_path")
             put("cached_size", 0L)
-            put("modified_ms", now)
         }
         writableDatabase.update("tracks", cv, "id = ?", arrayOf(id))
         putSetting(KEY_CACHE_STATE_MODIFIED_MS, now.toString())
@@ -487,7 +484,6 @@ class PowerfinDatabase private constructor(context: Context) :
             put("is_cached", 0)
             putNull("cached_path")
             put("cached_size", 0L)
-            put("modified_ms", now)
         }
         writableDatabase.update("tracks", cv, "is_cached = 1", null)
         putSetting(KEY_CACHE_STATE_MODIFIED_MS, now.toString())

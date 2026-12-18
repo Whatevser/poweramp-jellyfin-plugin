@@ -35,9 +35,4 @@ object PowerampTrackProviderConsts {
 
     // CALL_GET_DIR_METADATA Bundle extra key (String[] of ancestor document IDs)
     const val EXTRA_ANCESTORS = "ancestors"
-
-    // Suffix appended to cached track titles in Poweramp when "Mark Cached in Poweramp" is enabled.
-    // Using a suffix preserves A-Z title sorting in Poweramp's library categories.
-    const val OFFLINE_TITLE_SUFFIX = " [Cached]"
-    const val LEGACY_OFFLINE_TITLE_SUFFIX = " [Offline]"
 }

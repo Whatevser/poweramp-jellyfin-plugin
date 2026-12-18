@@ -1,11 +1,15 @@
 package com.powerfin.bridge.provider
 
+import com.powerfin.bridge.data.TrackEntity
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
  * Verifies that Poweramp Track Provider constants strictly match the official
- * maxmpz/powerampapi TrackProviderConsts.java contract.
+ * maxmpz/powerampapi TrackProviderConsts.java contract, and that canonical folder/playlist
+ * paths resolve cleanly without duplicating or mutating track rows.
  */
 class PowerampTrackProviderConstsTest {
 
@@ -28,6 +32,52 @@ class PowerampTrackProviderConstsTest {
         assertEquals("com.maxmpz.audioplayer:rescan", PowerampTrackProviderConsts.CALL_RESCAN)
         assertEquals("com.maxmpz.audioplayer:get_dir_metadata", PowerampTrackProviderConsts.CALL_GET_DIR_METADATA)
         assertEquals("ancestors", PowerampTrackProviderConsts.EXTRA_ANCESTORS)
-        assertEquals(" [Cached]", PowerampTrackProviderConsts.OFFLINE_TITLE_SUFFIX)
+    }
+
+    @Test
+    fun canonicalPlaylistPathsMatchSanitizedFolderHierarchy() {
+        val track = TrackEntity(
+            id = "abc123",
+            title = "Back in Black",
+            artist = "AC/DC",
+            albumArtist = "AC/DC",
+            album = "Back/In\\Black",
+            albumId = "alb1",
+            genre = "Rock",
+            trackNumber = 6,
+            discNumber = 1,
+            year = 1980,
+            durationMs = 255_000L,
+            bitrate = 320_000,
+            sizeBytes = 10_000_000L,
+            container = "mp3",
+            mimeType = "audio/mpeg",
+            fileName = "06 - Back in Black.mp3",
+            isFavorite = true,
+            playCount = 3,
+            hasCover = true,
+            hasLyrics = false,
+            waveform = null,
+            lyrics = null,
+            modifiedMs = 1700000000000L,
+            isCached = true
+        )
+
+        val relPath = PowerfinCanonicalPaths.playlistRelativePathFor(track)
+        assertEquals(
+            "Library/AC／DC/Back／In_Black/06 - Back in Black.mp3",
+            relPath
+        )
+        // Last parent folder segment must never contain unescaped path separators
+        val albumSeg = PowerfinCanonicalPaths.albumDisplayNameFor(track.album)
+        assertFalse(albumSeg.contains('/'))
+        assertFalse(albumSeg.contains('\\'))
+
+        val m3u8 = PowerfinCanonicalPaths.buildM3u8PlaylistContent(listOf(track))
+        assertTrue(m3u8.startsWith("#EXTM3U"))
+        assertTrue(m3u8.contains("#EXTINF:255,AC/DC - Back in Black"))
+        assertTrue(m3u8.contains(relPath))
+        // Track title inside playlist must remain completely unmutated (no [Cached] badge)
+        assertFalse(m3u8.contains("[Cached]"))
     }
 }

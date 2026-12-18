@@ -30,13 +30,15 @@ import java.io.FileNotFoundException
 /**
  * Android DocumentsProvider + Official Poweramp Track Provider running in an isolated :provider process.
  *
- * Virtual folder layout exposed to Poweramp:
+ * Single canonical virtual folder layout exposed to Poweramp (zero duplicate track entries):
  *   root
- *   ├── Cached Offline.m3u8        (dynamic playlist ordered by most recently cached/played)
- *   ├── Artists/<AlbumArtist>/<AlbumId>/<TrackId>
- *   ├── Albums/<AlbumId>/<TrackId>
- *   ├── Cached Offline/<TrackId>   (ordered by most recent; plays 100% offline!)
- *   └── Favorites/<TrackId>
+ *   ├── Library/<AlbumArtist>/<Album>/<FileName>   (immutable canonical identity for every track)
+ *   ├── Cached Offline.m3u8                        (dynamic playlist ordered by most recent; points to Library/...)
+ *   └── Favorites.m3u8                             (dynamic playlist of Jellyfin favorites; points to Library/...)
+ *
+ * Track metadata (documentId, displayName, title, lastModified, size, url) NEVER mutates when a song
+ * transitions between uncached, cached, and evicted — preserving Poweramp's Recently Played,
+ * Recently Added, play counts, ratings, and user-created playlists.
  */
 class PowerfinDocumentsProvider : DocumentsProvider() {
 
@@ -93,41 +95,31 @@ class PowerfinDocumentsProvider : DocumentsProvider() {
                     cursor, cols, DOC_ROOT, "Powerfin Library",
                     hasSubdirs = true, hasThumb = false, lastModifiedMs = maxOf(catalogTs, cacheTs)
                 )
-                documentId == DOC_ARTISTS -> addDirectoryRow(
-                    cursor, cols, DOC_ARTISTS, "Artists",
-                    hasSubdirs = true, hasThumb = false, lastModifiedMs = cacheTs
-                )
-                documentId == DOC_ALBUMS -> addDirectoryRow(
-                    cursor, cols, DOC_ALBUMS, "Albums",
-                    hasSubdirs = true, hasThumb = false, lastModifiedMs = cacheTs
-                )
-                documentId == DOC_CACHED -> addDirectoryRow(
-                    cursor, cols, DOC_CACHED, "Cached Offline",
-                    hasSubdirs = false, hasThumb = false, lastModifiedMs = cacheTs
-                )
-                documentId == DOC_FAVORITES -> addDirectoryRow(
-                    cursor, cols, DOC_FAVORITES, "Favorites",
-                    hasSubdirs = false, hasThumb = false, lastModifiedMs = cacheTs
+                documentId == DOC_LIBRARY -> addDirectoryRow(
+                    cursor, cols, DOC_LIBRARY, LIBRARY_DIR_NAME,
+                    hasSubdirs = true, hasThumb = false, lastModifiedMs = catalogTs
                 )
                 documentId == DOC_CACHED_PLAYLIST -> addPlaylistRow(
                     cursor, cols, DOC_CACHED_PLAYLIST, CACHED_PLAYLIST_DISPLAY_NAME, cacheTs
+                )
+                documentId == DOC_FAVORITES_PLAYLIST -> addPlaylistRow(
+                    cursor, cols, DOC_FAVORITES_PLAYLIST, FAVORITES_PLAYLIST_DISPLAY_NAME, catalogTs
                 )
                 documentId.startsWith(PREFIX_ARTIST) -> {
                     val artist = Uri.decode(documentId.removePrefix(PREFIX_ARTIST))
                     val artistTs = maxOf(db.getArtistLastModifiedMs(artist), catalogTs)
                     addDirectoryRow(
-                        cursor, cols, documentId, artist,
+                        cursor, cols, documentId, PowerfinCanonicalPaths.artistDisplayNameFor(artist),
                         hasSubdirs = true, hasThumb = false, lastModifiedMs = artistTs
                     )
                 }
                 documentId.startsWith(PREFIX_ALBUM) -> {
                     val albumId = documentId.removePrefix(PREFIX_ALBUM)
                     val firstTrack = db.getTracksInAlbum(albumId).firstOrNull()
-                    val hasThumb = firstTrack?.hasCover == true || cacheManager.hasLocalCover(albumId, firstTrack?.id)
                     val albumTs = maxOf(db.getAlbumLastModifiedMs(albumId), catalogTs)
                     addDirectoryRow(
-                        cursor, cols, documentId, firstTrack?.album ?: "Album",
-                        hasSubdirs = false, hasThumb = hasThumb, lastModifiedMs = albumTs
+                        cursor, cols, documentId, PowerfinCanonicalPaths.albumDisplayNameFor(firstTrack?.album.orEmpty()),
+                        hasSubdirs = false, hasThumb = true, lastModifiedMs = albumTs
                     )
                 }
                 documentId.startsWith(PREFIX_TRACK) -> {
@@ -144,8 +136,7 @@ class PowerfinDocumentsProvider : DocumentsProvider() {
                             config = config,
                             docId = documentId,
                             track = track,
-                            includeLyrics = wantsLyrics,
-                            trackAltOverride = null
+                            includeLyrics = wantsLyrics
                         )
                     }
                 }
@@ -171,54 +162,39 @@ class PowerfinDocumentsProvider : DocumentsProvider() {
 
             when {
                 parentDocumentId == DOC_ROOT -> {
-                    addDirectoryRow(cursor, cols, DOC_ARTISTS, "Artists", hasSubdirs = true, hasThumb = false, lastModifiedMs = cacheTs)
-                    addDirectoryRow(cursor, cols, DOC_ALBUMS, "Albums", hasSubdirs = true, hasThumb = false, lastModifiedMs = cacheTs)
-                    addDirectoryRow(cursor, cols, DOC_CACHED, "Cached Offline", hasSubdirs = false, hasThumb = false, lastModifiedMs = cacheTs)
-                    addDirectoryRow(cursor, cols, DOC_FAVORITES, "Favorites", hasSubdirs = false, hasThumb = false, lastModifiedMs = cacheTs)
+                    addDirectoryRow(
+                        cursor, cols, DOC_LIBRARY, LIBRARY_DIR_NAME,
+                        hasSubdirs = true, hasThumb = false, lastModifiedMs = catalogTs
+                    )
                     if (db.hasAnyCachedTracks()) {
                         addPlaylistRow(cursor, cols, DOC_CACHED_PLAYLIST, CACHED_PLAYLIST_DISPLAY_NAME, cacheTs)
                     }
+                    if (db.hasAnyFavoriteTracks()) {
+                        addPlaylistRow(cursor, cols, DOC_FAVORITES_PLAYLIST, FAVORITES_PLAYLIST_DISPLAY_NAME, catalogTs)
+                    }
                 }
-                parentDocumentId == DOC_ARTISTS -> {
+                parentDocumentId == DOC_LIBRARY -> {
                     for ((artist, lastMod) in db.getDistinctArtistsWithLastModified()) {
                         val docId = PREFIX_ARTIST + Uri.encode(artist)
-                        addDirectoryRow(cursor, cols, docId, artist, hasSubdirs = true, hasThumb = false, lastModifiedMs = maxOf(lastMod, catalogTs))
+                        addDirectoryRow(
+                            cursor, cols, docId, PowerfinCanonicalPaths.artistDisplayNameFor(artist),
+                            hasSubdirs = true, hasThumb = false, lastModifiedMs = maxOf(lastMod, catalogTs)
+                        )
                     }
                 }
                 parentDocumentId.startsWith(PREFIX_ARTIST) -> {
                     val artist = Uri.decode(parentDocumentId.removePrefix(PREFIX_ARTIST))
                     for ((albumId, albumName, lastMod) in db.getAlbumsForArtistWithLastModified(artist)) {
                         addDirectoryRow(
-                            cursor, cols, PREFIX_ALBUM + albumId, albumName,
+                            cursor, cols, PREFIX_ALBUM + albumId, PowerfinCanonicalPaths.albumDisplayNameFor(albumName),
                             hasSubdirs = false, hasThumb = true, lastModifiedMs = maxOf(lastMod, catalogTs)
-                        )
-                    }
-                }
-                parentDocumentId == DOC_ALBUMS -> {
-                    for (album in db.getAllAlbumsWithLastModified()) {
-                        val display = if (album.albumArtist.isNotBlank()) "${album.album} — ${album.albumArtist}" else album.album
-                        addDirectoryRow(
-                            cursor, cols, PREFIX_ALBUM + album.albumId, display,
-                            hasSubdirs = false, hasThumb = true, lastModifiedMs = maxOf(album.lastModifiedMs, catalogTs)
                         )
                     }
                 }
                 parentDocumentId.startsWith(PREFIX_ALBUM) -> {
                     val albumId = parentDocumentId.removePrefix(PREFIX_ALBUM)
                     for (track in db.getTracksInAlbum(albumId)) {
-                        addTrackRow(cursor, cols, config, PREFIX_TRACK + track.id, track, includeLyrics = false, trackAltOverride = null)
-                    }
-                }
-                parentDocumentId == DOC_CACHED -> {
-                    // Ordered by Most Recently Played / Cached so Poweramp shows newest offline tracks first
-                    val cached = db.getCachedTracks(CachedTracksSort.MOST_RECENT)
-                    cached.forEachIndexed { idx, track ->
-                        addTrackRow(cursor, cols, config, PREFIX_TRACK + track.id, track, includeLyrics = false, trackAltOverride = idx + 1)
-                    }
-                }
-                parentDocumentId == DOC_FAVORITES -> {
-                    for (track in db.getFavoriteTracks()) {
-                        addTrackRow(cursor, cols, config, PREFIX_TRACK + track.id, track, includeLyrics = false, trackAltOverride = null)
+                        addTrackRow(cursor, cols, config, PREFIX_TRACK + track.id, track, includeLyrics = false)
                     }
                 }
             }
@@ -231,14 +207,8 @@ class PowerfinDocumentsProvider : DocumentsProvider() {
 
     override fun isChildDocument(parentDocumentId: String, documentId: String): Boolean {
         if (parentDocumentId == DOC_ROOT) return true
-        if (parentDocumentId == DOC_ARTISTS &&
+        if (parentDocumentId == DOC_LIBRARY &&
             (documentId.startsWith(PREFIX_ARTIST) || documentId.startsWith(PREFIX_ALBUM) || documentId.startsWith(PREFIX_TRACK))
-        ) return true
-        if (parentDocumentId == DOC_ALBUMS &&
-            (documentId.startsWith(PREFIX_ALBUM) || documentId.startsWith(PREFIX_TRACK))
-        ) return true
-        if ((parentDocumentId == DOC_CACHED || parentDocumentId == DOC_FAVORITES) &&
-            documentId.startsWith(PREFIX_TRACK)
         ) return true
         if (parentDocumentId.startsWith(PREFIX_ARTIST) &&
             (documentId.startsWith(PREFIX_ALBUM) || documentId.startsWith(PREFIX_TRACK))
@@ -255,7 +225,10 @@ class PowerfinDocumentsProvider : DocumentsProvider() {
         signal?.throwIfCanceled()
 
         if (documentId == DOC_CACHED_PLAYLIST) {
-            return openCachedOfflinePlaylist()
+            return openPlaylistDocument("cached_offline.m3u8", db.getCachedTracks(CachedTracksSort.MOST_RECENT))
+        }
+        if (documentId == DOC_FAVORITES_PLAYLIST) {
+            return openPlaylistDocument("favorites.m3u8", db.getFavoriteTracks())
         }
 
         if (!documentId.startsWith(PREFIX_TRACK)) {
@@ -273,19 +246,10 @@ class PowerfinDocumentsProvider : DocumentsProvider() {
         }
     }
 
-    private fun openCachedOfflinePlaylist(): ParcelFileDescriptor {
+    private fun openPlaylistDocument(fileName: String, tracks: List<TrackEntity>): ParcelFileDescriptor {
         val ctx = context ?: throw FileNotFoundException("Context unavailable")
-        val cachedTracks = db.getCachedTracks(CachedTracksSort.MOST_RECENT)
-        val content = buildString {
-            appendLine("#EXTM3U")
-            for (track in cachedTracks) {
-                val durationSec = (track.durationMs / 1000L).coerceAtLeast(0L)
-                appendLine("#EXTINF:$durationSec,${track.artist} - ${track.title}")
-                // Poweramp resolves provider playlist lines via "parent_folder/file_name.ext"
-                appendLine("Cached Offline/${displayFileNameFor(track)}")
-            }
-        }
-        val playlistFile = File(ctx.filesDir, "cached_offline.m3u8")
+        val content = PowerfinCanonicalPaths.buildM3u8PlaylistContent(tracks)
+        val playlistFile = File(ctx.filesDir, fileName)
         playlistFile.writeText(content, Charsets.UTF_8)
         return ParcelFileDescriptor.open(playlistFile, ParcelFileDescriptor.MODE_READ_ONLY)
     }
@@ -401,16 +365,15 @@ class PowerfinDocumentsProvider : DocumentsProvider() {
         val docId = extractDocumentId(arg) ?: return Bundle.EMPTY
         val ancestors: Array<String> = when {
             docId == DOC_ROOT -> emptyArray()
-            docId == DOC_ARTISTS || docId == DOC_ALBUMS || docId == DOC_CACHED || docId == DOC_FAVORITES ->
-                arrayOf(DOC_ROOT)
-            docId.startsWith(PREFIX_ARTIST) -> arrayOf(DOC_ROOT, DOC_ARTISTS)
+            docId == DOC_LIBRARY -> arrayOf(DOC_ROOT)
+            docId.startsWith(PREFIX_ARTIST) -> arrayOf(DOC_ROOT, DOC_LIBRARY)
             docId.startsWith(PREFIX_ALBUM) -> {
                 val albumId = docId.removePrefix(PREFIX_ALBUM)
                 val first = db.getTracksInAlbum(albumId).firstOrNull()
                 if (first != null && first.albumArtist.isNotBlank()) {
-                    arrayOf(DOC_ROOT, DOC_ARTISTS, PREFIX_ARTIST + Uri.encode(first.albumArtist))
+                    arrayOf(DOC_ROOT, DOC_LIBRARY, PREFIX_ARTIST + Uri.encode(first.albumArtist))
                 } else {
-                    arrayOf(DOC_ROOT, DOC_ALBUMS)
+                    arrayOf(DOC_ROOT, DOC_LIBRARY)
                 }
             }
             else -> emptyArray()
@@ -486,33 +449,31 @@ class PowerfinDocumentsProvider : DocumentsProvider() {
         }
     }
 
+    /**
+     * Emits a track row whose identity and metadata remain 100% immutable across uncached <-> cached
+     * <-> evicted transitions:
+     *  - Never appends [Cached] to TITLE.
+     *  - Never bumps COLUMN_LAST_MODIFIED when caching/evicting.
+     *  - Never flips COLUMN_URL on cache (CALL_GET_URL serves cached tracks offline via 127.0.0.1).
+     *  - Keeps COLUMN_SIZE, COLUMN_FLAGS, and COLUMN_TRACK_WAVE invariant across cache state.
+     */
     private fun addTrackRow(
         cursor: MatrixCursor,
         cols: Array<out String>,
         config: AppConfig,
         docId: String,
         track: TrackEntity,
-        includeLyrics: Boolean,
-        trackAltOverride: Int?
+        includeLyrics: Boolean
     ) {
-        val isCached = cacheManager.isTrackCachedFast(track)
-        val useDynamicUrl = !isCached &&
-            !config.requiresPowerfinNetworkProxy &&
+        val useDynamicUrl = !config.requiresPowerfinNetworkProxy &&
             config.playbackStrategy == PlaybackStrategy.DIRECT_STREAM_PLUS_CACHE
 
-        val hasThumb = track.hasCover || isCached || cacheManager.hasLocalCover(track.albumId, track.id)
-        val docFlags = if (hasThumb) Document.FLAG_SUPPORTS_THUMBNAIL else 0
         val extraPaFlags = if (track.hasLyrics || !track.lyrics.isNullOrBlank()) {
             PowerampTrackProviderConsts.FLAG_HAS_LYRICS
         } else 0
 
-        val trackAlt = trackAltOverride ?: ((track.discNumber.coerceAtLeast(1) * 1000) + track.trackNumber.coerceAtLeast(0))
-        val displayFileName = displayFileNameFor(track)
-        val displayTitle = if (isCached && config.markCachedInPoweramp) {
-            "${track.title}${PowerampTrackProviderConsts.OFFLINE_TITLE_SUFFIX}"
-        } else {
-            track.title
-        }
+        val trackAlt = (track.discNumber.coerceAtLeast(1) * 1000) + track.trackNumber.coerceAtLeast(0)
+        val displayFileName = PowerfinCanonicalPaths.displayFileNameFor(track)
 
         var resolvedLyrics: String? = null
         if (includeLyrics && (track.hasLyrics || !track.lyrics.isNullOrBlank())) {
@@ -530,12 +491,12 @@ class PowerfinDocumentsProvider : DocumentsProvider() {
                 Document.COLUMN_DOCUMENT_ID -> row.add(docId)
                 Document.COLUMN_DISPLAY_NAME -> row.add(displayFileName)
                 Document.COLUMN_MIME_TYPE -> row.add(track.mimeType)
-                Document.COLUMN_FLAGS -> row.add(docFlags)
-                Document.COLUMN_SIZE -> row.add(if (isCached && track.cachedSize > 0L) track.cachedSize else track.sizeBytes)
+                Document.COLUMN_FLAGS -> row.add(Document.FLAG_SUPPORTS_THUMBNAIL)
+                Document.COLUMN_SIZE -> row.add(track.sizeBytes.takeIf { it > 0L } ?: track.cachedSize)
                 Document.COLUMN_LAST_MODIFIED -> row.add(track.modifiedMs.takeIf { it > 0L } ?: FALLBACK_EPOCH_MS)
 
                 // Standard MediaStore & Poweramp metadata columns
-                MediaStore.MediaColumns.TITLE -> row.add(displayTitle)
+                MediaStore.MediaColumns.TITLE -> row.add(track.title)
                 MediaStore.Audio.AudioColumns.ARTIST -> row.add(track.artist)
                 MediaStore.Audio.AudioColumns.ALBUM -> row.add(track.album)
                 MediaStore.Audio.AudioColumns.ALBUM_ARTIST,
@@ -554,14 +515,12 @@ class PowerfinDocumentsProvider : DocumentsProvider() {
                     if (useDynamicUrl) PowerampTrackProviderConsts.DYNAMIC_URL else null
                 )
                 PowerampTrackProviderConsts.COLUMN_TRACK_WAVE -> {
-                    // Precomputed 100-bar waveform from Jellyfin plugin, or empty ByteArray(0)
-                    // (for uncached tracks) so Poweramp doesn't download remote audio just to scan waves.
+                    // Precomputed 100-bar waveform from Jellyfin plugin, or constant empty ByteArray(0)
+                    // so Poweramp never downloads remote audio just to scan waves and row state never mutates.
                     if (track.waveform != null && track.waveform.isNotEmpty()) {
                         row.add(track.waveform)
-                    } else if (!isCached) {
-                        row.add(ByteArray(0))
                     } else {
-                        row.add(null)
+                        row.add(ByteArray(0))
                     }
                 }
                 PowerampTrackProviderConsts.COLUMN_TRACK_LYRICS -> row.add(
@@ -575,11 +534,6 @@ class PowerfinDocumentsProvider : DocumentsProvider() {
         }
     }
 
-    private fun displayFileNameFor(track: TrackEntity): String =
-        track.fileName.ifBlank {
-            "${track.trackNumber.toString().padStart(2, '0')} - ${track.title}.${track.container.ifBlank { "mp3" }}"
-        }
-
     companion object {
         private const val TAG = "PowerfinProvider"
         private const val FALLBACK_EPOCH_MS = 1700000000000L
@@ -587,12 +541,12 @@ class PowerfinDocumentsProvider : DocumentsProvider() {
 
         const val ROOT_ID = "powerfin_root"
         const val DOC_ROOT = "root"
-        const val DOC_ARTISTS = "dir:artists"
-        const val DOC_ALBUMS = "dir:albums"
-        const val DOC_CACHED = "dir:cached"
-        const val DOC_FAVORITES = "dir:favorites"
+        const val DOC_LIBRARY = "dir:library"
+        const val LIBRARY_DIR_NAME = "Library"
         const val DOC_CACHED_PLAYLIST = "playlist:cached_offline.m3u8"
         const val CACHED_PLAYLIST_DISPLAY_NAME = "Cached Offline.m3u8"
+        const val DOC_FAVORITES_PLAYLIST = "playlist:favorites.m3u8"
+        const val FAVORITES_PLAYLIST_DISPLAY_NAME = "Favorites.m3u8"
 
         const val PREFIX_ARTIST = "artist:"
         const val PREFIX_ALBUM = "album:"
@@ -629,5 +583,45 @@ class PowerfinDocumentsProvider : DocumentsProvider() {
             PowerampTrackProviderConsts.COLUMN_TRACK_WAVE,
             PowerampTrackProviderConsts.COLUMN_URL
         )
+    }
+}
+
+/**
+ * Pure Kotlin canonical folder & M3U8 playlist path formatter (no Android framework dependencies)
+ * shared by [PowerfinDocumentsProvider] and JVM unit tests.
+ */
+internal object PowerfinCanonicalPaths {
+    const val LIBRARY_DIR_NAME = "Library"
+
+    fun sanitizeFolderSegment(raw: String, fallback: String): String =
+        raw.replace('/', '／').replace('\\', '_').trim().ifBlank { fallback }
+
+    fun artistDisplayNameFor(albumArtist: String): String =
+        sanitizeFolderSegment(albumArtist, "Unknown Artist")
+
+    fun albumDisplayNameFor(album: String): String =
+        sanitizeFolderSegment(album, "Unknown Album")
+
+    fun displayFileNameFor(track: TrackEntity): String {
+        val ext = track.container.ifBlank { "mp3" }
+        val fallback = "${track.trackNumber.toString().padStart(2, '0')} - ${track.title}.$ext"
+        return sanitizeFolderSegment(track.fileName.ifBlank { fallback }, "${track.id}.$ext")
+    }
+
+    /**
+     * Canonical relative path matching the exact `COLUMN_DISPLAY_NAME` chain under `root`,
+     * allowing Poweramp to resolve `.m3u8` entries via `parent_folder/file_name.ext` back to
+     * the single canonical track row with zero duplicate files.
+     */
+    fun playlistRelativePathFor(track: TrackEntity): String =
+        "$LIBRARY_DIR_NAME/${artistDisplayNameFor(track.albumArtist)}/${albumDisplayNameFor(track.album)}/${displayFileNameFor(track)}"
+
+    fun buildM3u8PlaylistContent(tracks: List<TrackEntity>): String = buildString {
+        appendLine("#EXTM3U")
+        for (track in tracks) {
+            val durationSec = (track.durationMs / 1000L).coerceAtLeast(0L)
+            appendLine("#EXTINF:$durationSec,${track.artist} - ${track.title}")
+            appendLine(playlistRelativePathFor(track))
+        }
     }
 }

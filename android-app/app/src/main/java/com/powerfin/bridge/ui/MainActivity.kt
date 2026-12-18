@@ -1388,39 +1388,6 @@ private fun PowerfinScreen() {
                             )
                         }
 
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("Mark Cached Tracks in Poweramp", style = MaterialTheme.typography.bodyMedium)
-                                Text(
-                                    "Adds [Cached] to cached track titles and keeps Poweramp's Cached Offline folder & playlist synced.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            Switch(
-                                checked = config.markCachedInPoweramp,
-                                onCheckedChange = { enabled ->
-                                    scope.launch {
-                                        withContext(Dispatchers.IO) {
-                                            db.saveConfig(config.copy(markCachedInPoweramp = enabled))
-                                            db.bumpAllCachedTracksModifiedMs()
-                                        }
-                                        refreshState()
-                                        notifyProviderChanged(forceRescan = true, cause = "cached_badge_toggled")
-                                        statusMessage = if (enabled) {
-                                            "Enabled [Cached] tag for cached tracks in Poweramp (rescan requested)."
-                                        } else {
-                                            "Disabled [Cached] tag in Poweramp (rescan requested)."
-                                        }
-                                    }
-                                }
-                            )
-                        }
-
                         Text("Cache Retention Mode", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         CachePolicy.entries.forEach { policy ->
@@ -1840,7 +1807,7 @@ private fun CachedTracksScreen(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Text(
-                text = "${tracks.size} offline tracks · ${formatBytes(totalBytes)} on disk · Available offline in Poweramp under Folders -> Cached Offline, Playlists -> Cached Offline.m3u8, or tagged [Cached].",
+                text = "${tracks.size} offline tracks · ${formatBytes(totalBytes)} on disk · Available offline in Poweramp under Playlists -> Cached Offline.m3u8 (without modifying track titles, Recently Played, Recently Added, or your playlists).",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

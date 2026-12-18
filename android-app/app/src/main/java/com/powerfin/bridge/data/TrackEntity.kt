@@ -291,7 +291,6 @@ data class AppConfig(
     val preferredBitrateKbps: Int = 192,
     val precacheNextCount: Int = 2,
     val autoCacheAlbumArt: Boolean = true,
-    val markCachedInPoweramp: Boolean = true,
 
     // Forward proxy (supports both HTTP and HTTPS proxy endpoints + HTTP Basic auth)
     val forwardProxyEnabled: Boolean = false,

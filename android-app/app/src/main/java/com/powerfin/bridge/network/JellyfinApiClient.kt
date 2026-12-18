@@ -27,6 +27,7 @@ import java.net.Proxy
 import java.net.Socket
 import java.net.SocketAddress
 import java.net.URLEncoder
+import java.time.Instant
 import java.util.concurrent.TimeUnit
 import javax.net.SocketFactory
 import javax.net.ssl.SNIHostName
@@ -717,8 +718,13 @@ class JellyfinApiClient {
             hasLyrics = obj.optBoolean("HasLyrics", false),
             waveform = null,
             lyrics = null,
-            modifiedMs = System.currentTimeMillis()
+            modifiedMs = parseIsoTimestampMs(obj.optString("DateCreated", ""))
         )
+    }
+
+    private fun parseIsoTimestampMs(raw: String): Long {
+        if (raw.isBlank()) return 1700000000000L
+        return runCatching { Instant.parse(raw).toEpochMilli() }.getOrElse { 1700000000000L }
     }
 
     /**

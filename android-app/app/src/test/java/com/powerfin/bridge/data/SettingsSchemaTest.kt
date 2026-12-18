@@ -70,7 +70,6 @@ class SettingsSchemaTest {
             preferredBitrateKbps = 256,
             precacheNextCount = 4,
             autoCacheAlbumArt = false,
-            markCachedInPoweramp = false,
             forwardProxyEnabled = true,
             forwardProxyScheme = HttpScheme.HTTPS,
             forwardProxyHost = "proxy.example.com",
@@ -204,5 +203,24 @@ class SettingsSchemaTest {
         )
         assertEquals("https://music.example.com", disabledRp.serverUrl)
         assertEquals("https://music.example.com/jellyfin", disabledRp.copy(reverseProxyEnabled = true).serverUrl)
+    }
+
+    @Test
+    fun legacyBackupWithRemovedMarkCachedKeyImportsCleanly() {
+        val legacyJson = """
+            {
+              "app": "Powerfin",
+              "schemaVersion": 1,
+              "includesCredentials": false,
+              "settings": {
+                "serverHost": "music.example.com",
+                "markCachedInPoweramp": "true"
+              }
+            }
+        """.trimIndent()
+
+        val result = SettingsBackupCodec.importFromJson(legacyJson, AppConfig())
+        assertEquals("music.example.com", result.config.serverHost)
+        assertTrue(result.ignoredUnknownKeys.contains("markCachedInPoweramp"))
     }
 }
