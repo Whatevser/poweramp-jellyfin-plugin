@@ -1,0 +1,149 @@
+name: Build Jellyfin 12.x Plugin (.NET 10)
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'jellyfin-plugin/**'
+      - '.github/workflows/build-jellyfin-plugin.yml'
+    tags:
+      - 'v*'
+  pull_request:
+    branches: [ main, master ]
+    paths:
+      - 'jellyfin-plugin/**'
+      - '.github/workflows/build-jellyfin-plugin.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: jellyfin-plugin-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-jellyfin-plugin:
+    name: Build & Publish Jellyfin 12.x Plugin (.NET 10)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Compute Plugin Version
+        id: version
+        run: |
+          if [[ "${GITHUB_REF_NAME}" == plugin-v* ]]; then
+            RAW="${GITHUB_REF_NAME#plugin-v}"
+            RELEASE_TAG="${GITHUB_REF_NAME}"
+          elif [[ "${GITHUB_REF_NAME}" == v* ]]; then
+            RAW="${GITHUB_REF_NAME#v}"
+            RELEASE_TAG="${GITHUB_REF_NAME}"
+          else
+            RAW="1.0.${GITHUB_RUN_NUMBER}"
+            RELEASE_TAG="plugin-v${RAW}"
+          fi
+
+          # Ensure 4-part assembly/manifest version (major.minor.build.revision)
+          DOT_COUNT=$(awk -F'.' '{print NF-1}' <<< "$RAW")
+          if [ "$DOT_COUNT" -eq 2 ]; then
+            VERSION="${RAW}.0"
+          elif [ "$DOT_COUNT" -eq 1 ]; then
+            VERSION="${RAW}.0.0"
+          else
+            VERSION="${RAW}"
+          fi
+
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "Plugin version: ${VERSION} (release tag: ${RELEASE_TAG})"
+
+      - name: Restore & Build Jellyfin Plugin
+        working-directory: jellyfin-plugin
+        env:
+          PLUGIN_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          dotnet restore Jellyfin.Plugin.Powerfin.csproj
+          dotnet publish Jellyfin.Plugin.Powerfin.csproj \
+            --configuration Release \
+            --output ./publish \
+            -p:Version="${PLUGIN_VERSION}" \
+            -p:AssemblyVersion="${PLUGIN_VERSION}" \
+            -p:FileVersion="${PLUGIN_VERSION}"
+
+      - name: Package Jellyfin Plugin ZIP & Checksum
+        id: package
+        working-directory: jellyfin-plugin
+        env:
+          PLUGIN_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          ZIP_NAME="Jellyfin.Plugin.Powerfin_${PLUGIN_VERSION}.zip"
+          mkdir -p dist
+          cp publish/Jellyfin.Plugin.Powerfin.dll dist/
+          (cd dist && zip -r "../${ZIP_NAME}" .)
+          MD5=$(md5sum "${ZIP_NAME}" | awk '{print $1}')
+          echo "md5=${MD5}" >> "$GITHUB_OUTPUT"
+          echo "zip_name=${ZIP_NAME}" >> "$GITHUB_OUTPUT"
+          echo "Built ${ZIP_NAME} (MD5: ${MD5})"
+
+      - name: Upload Jellyfin Plugin Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: jellyfin-plugin-powerfin
+          path: jellyfin-plugin/Jellyfin.Plugin.Powerfin_*.zip
+
+      - name: Publish Plugin GitHub Release
+        if: github.event_name != 'pull_request'
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.version.outputs.release_tag }}
+          name: Powerfin Jellyfin Plugin ${{ steps.version.outputs.version }}
+          generate_release_notes: true
+          files: jellyfin-plugin/Jellyfin.Plugin.Powerfin_*.zip
+
+      - name: Update Jellyfin Plugin Repository Manifest
+        if: github.event_name != 'pull_request'
+        env:
+          PLUGIN_ZIP: ${{ steps.package.outputs.zip_name }}
+          PLUGIN_MD5: ${{ steps.package.outputs.md5 }}
+          PLUGIN_VER: ${{ steps.version.outputs.version }}
+          RELEASE_TAG: ${{ steps.version.outputs.release_tag }}
+          REPO: ${{ github.repository }}
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
+        run: |
+          TIMESTAMP=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          SOURCE_URL="https://github.com/${REPO}/releases/download/${RELEASE_TAG}/${PLUGIN_ZIP}"
+          CHANGELOG="${COMMIT_MSG:-Automated plugin build ${PLUGIN_VER}}"
+          CHANGELOG=$(printf '%s' "$CHANGELOG" | head -n 1)
+
+          jq \
+            --arg ver "$PLUGIN_VER" \
+            --arg url "$SOURCE_URL" \
+            --arg md5 "$PLUGIN_MD5" \
+            --arg ts "$TIMESTAMP" \
+            --arg log "$CHANGELOG" \
+            '.[0].versions = ([{
+              version: $ver,
+              changelog: $log,
+              targetAbi: "12.4.0.0",
+              sourceUrl: $url,
+              checksum: $md5,
+              timestamp: $ts
+            }] + (.[0].versions | map(select(.version != $ver and .checksum != "00000000000000000000000000000000"))))[0:10]' \
+            manifest.json > manifest.tmp.json && mv manifest.tmp.json manifest.json
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add manifest.json
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: update Jellyfin manifest for ${PLUGIN_VER} [skip ci]"
+            git pull --rebase origin main
+            git push origin HEAD:main
+          fi

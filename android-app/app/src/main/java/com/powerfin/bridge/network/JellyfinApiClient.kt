@@ -3,8 +3,12 @@ package com.powerfin.bridge.network
 import android.os.Build
 import android.util.Base64
 import com.powerfin.bridge.data.AppConfig
+import com.powerfin.bridge.data.HttpScheme
+import com.powerfin.bridge.data.PluginDiagnostic
+import com.powerfin.bridge.data.PluginHealthState
 import com.powerfin.bridge.data.ServerMode
 import com.powerfin.bridge.data.TrackEntity
+import okhttp3.Credentials
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -13,49 +17,151 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.Socket
+import java.net.SocketAddress
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
+import javax.net.SocketFactory
+import javax.net.ssl.SNIHostName
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
 
 data class AuthResult(
     val userId: String,
     val accessToken: String,
     val serverName: String,
     val serverMode: ServerMode,
-    val pluginVersion: String
+    val pluginVersion: String,
+    val pluginDiagnostic: PluginDiagnostic
 )
 
 data class SyncOutcome(
     val tracksSynced: Int,
     val deletedCount: Int,
     val newCursor: String,
-    val usedPlugin: Boolean
+    val usedPlugin: Boolean,
+    val pluginDiagnostic: PluginDiagnostic? = null
 )
 
 /**
- * Dual-mode Jellyfin 10.11 / 12.x API client.
- * Automatically detects the Powerfin Jellyfin plugin via GET /Powerfin/ping and uses
- * sub-second delta sync + waveforms + guaranteed byte-range audio when present;
- * falls back seamlessly to pure standard Jellyfin 10.11/12.x REST APIs when absent.
+ * Dual-mode Jellyfin 10.11 / 12.x API client with:
+ * - Forward proxy support (both HTTP and HTTPS proxy endpoints + HTTP Basic auth credentials)
+ * - Reverse proxy support (standard ports, subpaths, optional Basic auth & custom headers)
+ * - Detailed Powerfin plugin health diagnostics
  */
 class JellyfinApiClient {
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
-    val httpClient: OkHttpClient = OkHttpClient.Builder()
+    private val baseClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
 
-    fun buildAuthHeader(deviceId: String, accessToken: String? = null): String {
+    @Volatile
+    private var cachedProxySignature: String = ""
+
+    @Volatile
+    private var cachedProxyClient: OkHttpClient = baseClient
+
+    /**
+     * Returns a pooled [OkHttpClient] configured for [config]'s forward proxy settings
+     * (direct, HTTP forward proxy, or HTTPS forward proxy with optional HTTP Basic credentials).
+     */
+    fun httpClientFor(config: AppConfig): OkHttpClient {
+        if (!config.forwardProxyEnabled || config.forwardProxyHost.isBlank()) {
+            return baseClient
+        }
+
+        val proxyHost = config.forwardProxyHost.trim()
+        val proxyPort = config.forwardProxyPort.coerceIn(1, 65535)
+        val sig = listOf(
+            config.forwardProxyScheme.wireValue,
+            proxyHost,
+            proxyPort.toString(),
+            config.forwardProxyUsername,
+            config.forwardProxyPassword
+        ).joinToString("|")
+
+        if (sig == cachedProxySignature) {
+            return cachedProxyClient
+        }
+
+        return synchronized(this) {
+            if (sig == cachedProxySignature) {
+                return@synchronized cachedProxyClient
+            }
+
+            val builder = baseClient.newBuilder()
+                .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress.createUnresolved(proxyHost, proxyPort)))
+
+            if (config.forwardProxyScheme == HttpScheme.HTTPS) {
+                builder.socketFactory(ProxyTlsSocketFactory(proxyHost))
+            }
+
+            if (config.forwardProxyUsername.isNotBlank() || config.forwardProxyPassword.isNotBlank()) {
+                val proxyCred = Credentials.basic(config.forwardProxyUsername, config.forwardProxyPassword)
+                builder.proxyAuthenticator { _, response ->
+                    if (response.request.header("Proxy-Authorization") != null) {
+                        null
+                    } else {
+                        response.request.newBuilder()
+                            .header("Proxy-Authorization", proxyCred)
+                            .build()
+                    }
+                }
+            }
+
+            builder.build().also {
+                cachedProxySignature = sig
+                cachedProxyClient = it
+            }
+        }
+    }
+
+    fun buildJellyfinAuthValue(deviceId: String, accessToken: String? = null): String {
         val safeDevice = Build.MODEL.replace("\"", "").ifBlank { "Android" }
         val base = """MediaBrowser Client="Powerfin", Device="$safeDevice", DeviceId="$deviceId", Version="1.0.0""""
         return if (!accessToken.isNullOrBlank()) """$base, Token="$accessToken"""" else base
     }
 
+    private fun Request.Builder.applyProxyAndAuthHeaders(
+        config: AppConfig,
+        accessTokenOverride: String? = config.accessToken
+    ): Request.Builder {
+        val jellyfinAuth = buildJellyfinAuthValue(config.deviceId, accessTokenOverride)
+        val hasReverseBasic = config.reverseProxyBasicUsername.isNotBlank() || config.reverseProxyBasicPassword.isNotBlank()
+
+        if (hasReverseBasic) {
+            // Send reverse-proxy Basic Auth in Authorization and Jellyfin auth in X-Emby-Authorization
+            // so both reverse proxy and Jellyfin authenticate cleanly without header collision.
+            header("Authorization", Credentials.basic(config.reverseProxyBasicUsername, config.reverseProxyBasicPassword))
+            header("X-Emby-Authorization", jellyfinAuth)
+        } else {
+            header("Authorization", jellyfinAuth)
+        }
+
+        if (config.reverseProxyHeaderName.isNotBlank() && config.reverseProxyHeaderValue.isNotBlank()) {
+            runCatching {
+                header(config.reverseProxyHeaderName.trim(), config.reverseProxyHeaderValue)
+            }
+        }
+        return this
+    }
+
     @Throws(IOException::class)
-    fun authenticate(rawServerUrl: String, username: String, password: String, deviceId: String): AuthResult {
-        val baseUrl = normalizeUrl(rawServerUrl)
+    fun authenticate(config: AppConfig, username: String, password: String): AuthResult {
+        val baseUrl = normalizeUrl(config.serverUrl)
+        if (baseUrl.isBlank()) {
+            throw IOException("Server host is empty")
+        }
+
         val bodyJson = JSONObject()
             .put("Username", username)
             .put("Pw", password)
@@ -63,55 +169,280 @@ class JellyfinApiClient {
 
         val request = Request.Builder()
             .url("$baseUrl/Users/AuthenticateByName")
-            .header("Authorization", buildAuthHeader(deviceId))
+            .applyProxyAndAuthHeaders(config, accessTokenOverride = null)
             .post(bodyJson.toRequestBody(jsonMediaType))
             .build()
 
-        httpClient.newCall(request).execute().use { resp ->
+        val client = httpClientFor(config)
+        client.newCall(request).execute().use { resp ->
             if (!resp.isSuccessful) {
-                throw IOException("Jellyfin login failed (HTTP ${resp.code})")
+                val snippet = resp.body?.string().orEmpty().take(180).trim()
+                val hint = when (resp.code) {
+                    401 -> "Check username/password (or reverse proxy auth)."
+                    407 -> "Forward proxy rejected credentials (HTTP 407)."
+                    else -> snippet.ifBlank { "Check URL, port, and proxy settings." }
+                }
+                throw IOException("Jellyfin login failed (HTTP ${resp.code}): $hint")
             }
+
             val payload = JSONObject(resp.body?.string().orEmpty())
             val token = payload.getString("AccessToken")
             val userId = payload.getJSONObject("User").getString("Id")
 
-            val serverName = fetchServerName(baseUrl, deviceId, token)
-            val (mode, pluginVer) = detectPlugin(baseUrl, deviceId, token)
-            return AuthResult(userId, token, serverName, mode, pluginVer)
+            val authedConfig = config.copy(userId = userId, accessToken = token)
+            val serverName = fetchServerName(authedConfig)
+            val diagnostic = checkPluginHealth(authedConfig)
+            val mode = if (diagnostic.state == PluginHealthState.HEALTHY) {
+                ServerMode.POWERFIN_PLUGIN
+            } else {
+                ServerMode.STANDARD_JELLYFIN
+            }
+            return AuthResult(
+                userId = userId,
+                accessToken = token,
+                serverName = serverName,
+                serverMode = mode,
+                pluginVersion = diagnostic.pluginVersion,
+                pluginDiagnostic = diagnostic
+            )
         }
     }
 
-    fun detectPlugin(baseUrl: String, deviceId: String, token: String): Pair<ServerMode, String> {
+    /**
+     * Probes the Powerfin Jellyfin plugin and returns detailed health & debugging info:
+     * - Distinguishes healthy, genuinely not installed, installed-but-broken/pending-restart,
+     *   auth/reverse-proxy misconfiguration, and server 5xx errors.
+     */
+    fun checkPluginHealth(config: AppConfig): PluginDiagnostic {
+        val baseUrl = normalizeUrl(config.serverUrl)
+        if (baseUrl.isBlank() || config.accessToken.isBlank()) {
+            return PluginDiagnostic(
+                state = PluginHealthState.UNKNOWN,
+                summary = "Sign in to check Powerfin plugin status."
+            )
+        }
+
+        val client = httpClientFor(config)
+        val pingUrl = "$baseUrl/Powerfin/ping"
+        val startedMs = System.currentTimeMillis()
         val req = Request.Builder()
-            .url("${normalizeUrl(baseUrl)}/Powerfin/ping")
-            .header("Authorization", buildAuthHeader(deviceId, token))
+            .url(pingUrl)
+            .applyProxyAndAuthHeaders(config)
             .get()
             .build()
 
         return try {
-            httpClient.newCall(req).execute().use { resp ->
+            client.newCall(req).execute().use { resp ->
+                val elapsedMs = System.currentTimeMillis() - startedMs
+                val contentType = resp.header("Content-Type").orEmpty()
+                val body = resp.body?.string().orEmpty()
+                val snippet = body.replace('\n', ' ').trim().take(240)
+
                 if (resp.isSuccessful) {
-                    val json = JSONObject(resp.body?.string().orEmpty())
-                    if (json.optString("plugin").equals("Powerfin", ignoreCase = true)) {
-                        return ServerMode.POWERFIN_PLUGIN to json.optString("version", "1.0.0")
+                    val json = runCatching { JSONObject(body) }.getOrNull()
+                    val pluginName = json?.optString("plugin").orEmpty()
+                    if (json == null || !pluginName.equals("Powerfin", ignoreCase = true)) {
+                        return PluginDiagnostic(
+                            state = PluginHealthState.ERROR,
+                            summary = "Plugin endpoint returned unexpected payload (HTTP ${resp.code}).",
+                            debugDetails = buildString {
+                                appendLine("Endpoint: GET $pingUrl")
+                                appendLine("HTTP: ${resp.code} (${elapsedMs}ms), Content-Type: ${contentType.ifBlank { "none" }}")
+                                appendLine("Body: ${snippet.ifBlank { "<empty>" }}")
+                                append("Hint: A reverse proxy may be intercepting /Powerfin/ping or returning an HTML login/error page.")
+                            }
+                        )
+                    }
+
+                    val version = json.optString("version", "1.0.0")
+                    val capsArr = json.optJSONArray("capabilities")
+                    val caps = buildList {
+                        if (capsArr != null) {
+                            for (i in 0 until capsArr.length()) {
+                                add(capsArr.optString(i))
+                            }
+                        }
+                    }
+
+                    // Also verify /Powerfin/sync responds cleanly so runtime plugin failures are caught immediately.
+                    val syncCheck = probePluginSyncEndpoint(client, config, baseUrl)
+                    if (syncCheck != null) {
+                        return PluginDiagnostic(
+                            state = PluginHealthState.ERROR,
+                            summary = "Plugin v$version responded to /ping, but /Powerfin/sync failed.",
+                            pluginVersion = version,
+                            capabilities = caps,
+                            debugDetails = syncCheck
+                        )
+                    }
+
+                    val capsLabel = if (caps.isNotEmpty()) caps.joinToString(", ") else "enabled"
+                    return PluginDiagnostic(
+                        state = PluginHealthState.HEALTHY,
+                        summary = "Powerfin Plugin v$version active ($capsLabel) · ${elapsedMs}ms",
+                        pluginVersion = version,
+                        capabilities = caps,
+                        debugDetails = "GET $pingUrl -> 200 OK (${elapsedMs}ms)"
+                    )
+                }
+
+                // Non-2xx response from /Powerfin/ping — check /Plugins list to see if plugin is installed but broken/pending restart.
+                val serverPlugin = inspectServerPluginsList(client, config, baseUrl)
+                if (resp.code == 404) {
+                    if (serverPlugin != null) {
+                        val statusHint = when (serverPlugin.status.lowercase()) {
+                            "restart" -> "Restart your Jellyfin server to activate the installed Powerfin plugin."
+                            "malfunctioned", "notsupported" -> "Plugin failed to load in Jellyfin (ABI/version mismatch). Check Jellyfin server logs."
+                            "disabled" -> "Plugin is disabled in Jellyfin Dashboard -> Plugins."
+                            else -> "Plugin is listed as '${serverPlugin.status}' on the server, yet /Powerfin/ping returned 404. Check reverse proxy path rules or Jellyfin logs."
+                        }
+                        return PluginDiagnostic(
+                            state = PluginHealthState.ERROR,
+                            summary = "Plugin detected on server (v${serverPlugin.version}, status: ${serverPlugin.status}) but /Powerfin/ping returned HTTP 404.",
+                            pluginVersion = serverPlugin.version,
+                            debugDetails = buildString {
+                                appendLine("Endpoint: GET $pingUrl -> HTTP 404 (${elapsedMs}ms)")
+                                appendLine("Server /Plugins entry: ${serverPlugin.name} v${serverPlugin.version} [Status=${serverPlugin.status}, Id=${serverPlugin.id}]")
+                                if (snippet.isNotBlank()) appendLine("Response: $snippet")
+                                append("Hint: $statusHint")
+                            }
+                        )
+                    }
+
+                    return PluginDiagnostic(
+                        state = PluginHealthState.NOT_INSTALLED,
+                        summary = "Powerfin plugin not installed — using Standard Jellyfin API mode.",
+                        debugDetails = "GET $pingUrl -> HTTP 404 (${elapsedMs}ms). Not listed in /Plugins."
+                    )
+                }
+
+                val hint = when (resp.code) {
+                    401, 403 -> "Authentication rejected on /Powerfin/ping. If behind a reverse proxy, ensure Authorization / X-Emby-Authorization headers are forwarded."
+                    407 -> "Forward proxy authentication failed (HTTP 407). Verify forward proxy username/password."
+                    in 500..599 -> "Jellyfin threw a server error inside the Powerfin plugin. Inspect Jellyfin server logs for stack traces."
+                    else -> "Unexpected HTTP ${resp.code} from plugin endpoint."
+                }
+                PluginDiagnostic(
+                    state = PluginHealthState.ERROR,
+                    summary = "Plugin health check failed (HTTP ${resp.code}).",
+                    pluginVersion = serverPlugin?.version.orEmpty(),
+                    debugDetails = buildString {
+                        appendLine("Endpoint: GET $pingUrl -> HTTP ${resp.code} (${elapsedMs}ms)")
+                        if (serverPlugin != null) {
+                            appendLine("Server /Plugins entry: ${serverPlugin.name} v${serverPlugin.version} [Status=${serverPlugin.status}]")
+                        }
+                        appendLine("Content-Type: ${contentType.ifBlank { "none" }}")
+                        if (snippet.isNotBlank()) appendLine("Body: $snippet")
+                        append("Hint: $hint")
+                    }
+                )
+            }
+        } catch (ex: Exception) {
+            PluginDiagnostic(
+                state = PluginHealthState.ERROR,
+                summary = "Plugin check failed: ${ex.javaClass.simpleName}: ${ex.message ?: "network error"}",
+                debugDetails = buildString {
+                    appendLine("Endpoint: GET $pingUrl")
+                    appendLine("Proxy: ${if (config.forwardProxyEnabled) "${config.forwardProxyScheme.wireValue}://${config.forwardProxyHost}:${config.forwardProxyPort}" else "Direct"}")
+                    appendLine("Exception: ${ex.javaClass.name}: ${ex.message}")
+                    append("Hint: Check server URL, port, TLS certificate, and forward/reverse proxy settings.")
+                }
+            )
+        }
+    }
+
+    private data class ServerPluginEntry(
+        val id: String,
+        val name: String,
+        val version: String,
+        val status: String
+    )
+
+    private fun inspectServerPluginsList(
+        client: OkHttpClient,
+        config: AppConfig,
+        baseUrl: String
+    ): ServerPluginEntry? {
+        val req = Request.Builder()
+            .url("$baseUrl/Plugins")
+            .applyProxyAndAuthHeaders(config)
+            .get()
+            .build()
+
+        return runCatching {
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val arr = JSONArray(resp.body?.string().orEmpty())
+                for (i in 0 until arr.length()) {
+                    val obj = arr.getJSONObject(i)
+                    val id = obj.optString("Id", "")
+                    val name = obj.optString("Name", "")
+                    if (id.replace("-", "").equals(POWERFIN_PLUGIN_GUID_COMPACT, ignoreCase = true) ||
+                        name.contains("Powerfin", ignoreCase = true)
+                    ) {
+                        return ServerPluginEntry(
+                            id = id,
+                            name = name,
+                            version = obj.optString("Version", "unknown"),
+                            status = obj.optString("Status", "Unknown")
+                        )
                     }
                 }
-                ServerMode.STANDARD_JELLYFIN to ""
+                null
             }
-        } catch (_: Exception) {
-            ServerMode.STANDARD_JELLYFIN to ""
-        }
+        }.getOrNull()
     }
 
-    private fun fetchServerName(baseUrl: String, deviceId: String, token: String): String {
+    /**
+     * Probes GET /Powerfin/sync with a future cursor so the payload is tiny (0 tracks) while still
+     * verifying the Jellyfin plugin's auth, user lookup, and library query execute without throwing.
+     */
+    private fun probePluginSyncEndpoint(
+        client: OkHttpClient,
+        config: AppConfig,
+        baseUrl: String
+    ): String? {
+        val syncUrl = "$baseUrl/Powerfin/sync?since=2099-01-01T00:00:00Z"
         val req = Request.Builder()
-            .url("$baseUrl/System/Info/Public")
-            .header("Authorization", buildAuthHeader(deviceId, token))
+            .url(syncUrl)
+            .applyProxyAndAuthHeaders(config)
             .get()
             .build()
 
         return try {
-            httpClient.newCall(req).execute().use { resp ->
+            client.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val body = resp.body?.string().orEmpty()
+                    val json = runCatching { JSONObject(body) }.getOrNull()
+                    if (json != null && json.has("serverCursorUtc")) {
+                        null
+                    } else {
+                        "Endpoint: GET $syncUrl\nHTTP ${resp.code} returned invalid JSON: ${body.take(200)}"
+                    }
+                } else {
+                    val body = resp.body?.string().orEmpty().take(240).trim()
+                    buildString {
+                        appendLine("Endpoint: GET $syncUrl -> HTTP ${resp.code}")
+                        if (body.isNotBlank()) appendLine("Body: $body")
+                        append("Hint: /Powerfin/ping works, but /Powerfin/sync failed. Check Jellyfin server logs for plugin exceptions.")
+                    }
+                }
+            }
+        } catch (ex: Exception) {
+            "Endpoint: GET $syncUrl\nException: ${ex.javaClass.simpleName}: ${ex.message}"
+        }
+    }
+
+    private fun fetchServerName(config: AppConfig): String {
+        val baseUrl = normalizeUrl(config.serverUrl)
+        val req = Request.Builder()
+            .url("$baseUrl/System/Info/Public")
+            .applyProxyAndAuthHeaders(config)
+            .get()
+            .build()
+
+        return try {
+            httpClientFor(config).newCall(req).execute().use { resp ->
                 if (resp.isSuccessful) {
                     JSONObject(resp.body?.string().orEmpty()).optString("ServerName", "Jellyfin")
                 } else {
@@ -124,7 +455,7 @@ class JellyfinApiClient {
     }
 
     /**
-     * Performs either sub-second Powerfin Plugin delta sync or paginated Standard Jellyfin 12.x sync.
+     * Performs either Powerfin Plugin delta sync or paginated Standard Jellyfin 10.11/12.x sync.
      */
     @Throws(IOException::class)
     fun syncLibrary(
@@ -133,12 +464,12 @@ class JellyfinApiClient {
         onBatchReady: (tracks: List<TrackEntity>, replaceAll: Boolean, deletedIds: List<String>) -> Unit
     ): SyncOutcome {
         val baseUrl = normalizeUrl(config.serverUrl)
-        val (detectedMode, _) = detectPlugin(baseUrl, config.deviceId, config.accessToken)
+        val diagnostic = checkPluginHealth(config)
 
-        return if (detectedMode == ServerMode.POWERFIN_PLUGIN) {
-            syncViaPowerfinPlugin(config, baseUrl, forceFull, onBatchReady)
+        return if (diagnostic.state == PluginHealthState.HEALTHY) {
+            syncViaPowerfinPlugin(config, baseUrl, forceFull, diagnostic, onBatchReady)
         } else {
-            syncViaStandardJellyfin(config, baseUrl, onBatchReady)
+            syncViaStandardJellyfin(config, baseUrl, diagnostic, onBatchReady)
         }
     }
 
@@ -146,6 +477,7 @@ class JellyfinApiClient {
         config: AppConfig,
         baseUrl: String,
         forceFull: Boolean,
+        diagnostic: PluginDiagnostic,
         onBatchReady: (List<TrackEntity>, Boolean, List<String>) -> Unit
     ): SyncOutcome {
         val cursorParam = if (!forceFull && config.lastSyncCursor.isNotBlank()) {
@@ -156,14 +488,19 @@ class JellyfinApiClient {
 
         val req = Request.Builder()
             .url("$baseUrl/Powerfin/sync$cursorParam")
-            .header("Authorization", buildAuthHeader(config.deviceId, config.accessToken))
+            .applyProxyAndAuthHeaders(config)
             .get()
             .build()
 
-        httpClient.newCall(req).execute().use { resp ->
+        httpClientFor(config).newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
-                // Gracefully fall back to standard API if plugin route errors out
-                return syncViaStandardJellyfin(config, baseUrl, onBatchReady)
+                val fallbackDiag = PluginDiagnostic(
+                    state = PluginHealthState.ERROR,
+                    summary = "Plugin /Powerfin/sync returned HTTP ${resp.code}; fell back to Standard API.",
+                    pluginVersion = diagnostic.pluginVersion,
+                    debugDetails = "GET $baseUrl/Powerfin/sync$cursorParam -> HTTP ${resp.code}: ${resp.body?.string().orEmpty().take(200)}"
+                )
+                return syncViaStandardJellyfin(config, baseUrl, fallbackDiag, onBatchReady)
             }
 
             val json = JSONObject(resp.body?.string().orEmpty())
@@ -215,18 +552,20 @@ class JellyfinApiClient {
             }
 
             onBatchReady(tracks, isFull, deleted)
-            return SyncOutcome(tracks.size, deleted.size, newCursor, usedPlugin = true)
+            return SyncOutcome(tracks.size, deleted.size, newCursor, usedPlugin = true, pluginDiagnostic = diagnostic)
         }
     }
 
     private fun syncViaStandardJellyfin(
         config: AppConfig,
         baseUrl: String,
+        diagnostic: PluginDiagnostic,
         onBatchReady: (List<TrackEntity>, Boolean, List<String>) -> Unit
     ): SyncOutcome {
         val allTracks = ArrayList<TrackEntity>()
         var startIndex = 0
         val pageSize = 500
+        val client = httpClientFor(config)
 
         while (true) {
             val url = "$baseUrl/Users/${config.userId}/Items" +
@@ -239,11 +578,11 @@ class JellyfinApiClient {
 
             val req = Request.Builder()
                 .url(url)
-                .header("Authorization", buildAuthHeader(config.deviceId, config.accessToken))
+                .applyProxyAndAuthHeaders(config)
                 .get()
                 .build()
 
-            httpClient.newCall(req).execute().use { resp ->
+            client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {
                     throw IOException("Jellyfin Items sync failed (HTTP ${resp.code})")
                 }
@@ -251,7 +590,7 @@ class JellyfinApiClient {
                 val items = root.optJSONArray("Items") ?: JSONArray()
                 if (items.length() == 0) {
                     onBatchReady(allTracks, true, emptyList())
-                    return SyncOutcome(allTracks.size, 0, "", usedPlugin = false)
+                    return SyncOutcome(allTracks.size, 0, "", usedPlugin = false, pluginDiagnostic = diagnostic)
                 }
 
                 for (i in 0 until items.length()) {
@@ -260,7 +599,7 @@ class JellyfinApiClient {
 
                 if (items.length() < pageSize) {
                     onBatchReady(allTracks, true, emptyList())
-                    return SyncOutcome(allTracks.size, 0, "", usedPlugin = false)
+                    return SyncOutcome(allTracks.size, 0, "", usedPlugin = false, pluginDiagnostic = diagnostic)
                 }
                 startIndex += items.length()
             }
@@ -340,7 +679,6 @@ class JellyfinApiClient {
                     "&TranscodingContainer=${config.preferredCodec}" +
                     "&TranscodingProtocol=http"
             } else {
-                // /Items/{id}/Download avoids Jellyfin 10.11 /Audio/{id}/stream MIME & range regressions.
                 "$baseUrl/Items/${track.id}/Download"
             }
         }
@@ -356,7 +694,7 @@ class JellyfinApiClient {
     fun buildAudioRequest(config: AppConfig, track: TrackEntity, rangeHeader: String? = null): Request {
         val builder = Request.Builder()
             .url(buildAudioUrl(config, track, includeTokenQuery = false))
-            .header("Authorization", buildAuthHeader(config.deviceId, config.accessToken))
+            .applyProxyAndAuthHeaders(config)
             .get()
         if (!rangeHeader.isNullOrBlank()) {
             builder.header("Range", rangeHeader)
@@ -368,12 +706,12 @@ class JellyfinApiClient {
         val baseUrl = normalizeUrl(config.serverUrl)
         val req = Request.Builder()
             .url("$baseUrl/Items/$albumId/Images/Primary?maxWidth=600&quality=85")
-            .header("Authorization", buildAuthHeader(config.deviceId, config.accessToken))
+            .applyProxyAndAuthHeaders(config)
             .get()
             .build()
 
         return try {
-            httpClient.newCall(req).execute().use { resp ->
+            httpClientFor(config).newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return false
                 val bytes = resp.body?.bytes() ?: return false
                 if (bytes.isEmpty()) return false
@@ -388,28 +726,37 @@ class JellyfinApiClient {
 
     fun fetchLyrics(config: AppConfig, trackId: String): String? {
         val baseUrl = normalizeUrl(config.serverUrl)
-        val url = if (config.serverMode == ServerMode.POWERFIN_PLUGIN) {
-            "$baseUrl/Powerfin/lyrics/$trackId"
-        } else {
-            "$baseUrl/Audio/$trackId/Lyrics"
+        val client = httpClientFor(config)
+
+        if (config.serverMode == ServerMode.POWERFIN_PLUGIN) {
+            val pluginReq = Request.Builder()
+                .url("$baseUrl/Powerfin/lyrics/$trackId")
+                .applyProxyAndAuthHeaders(config)
+                .get()
+                .build()
+            val sidecar = runCatching {
+                client.newCall(pluginReq).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use null
+                    JSONObject(resp.body?.string().orEmpty())
+                        .optString("content")
+                        .takeIf { it.isNotBlank() }
+                }
+            }.getOrNull()
+            if (sidecar != null) return sidecar
         }
 
-        val req = Request.Builder()
-            .url(url)
-            .header("Authorization", buildAuthHeader(config.deviceId, config.accessToken))
+        // Standard Jellyfin lyrics endpoint (supports embedded lyrics + Jellyfin lyric providers)
+        val stdReq = Request.Builder()
+            .url("$baseUrl/Audio/$trackId/Lyrics")
+            .applyProxyAndAuthHeaders(config)
             .get()
             .build()
 
         return try {
-            httpClient.newCall(req).execute().use { resp ->
+            client.newCall(stdReq).execute().use { resp ->
                 if (!resp.isSuccessful) return null
-                val body = resp.body?.string().orEmpty()
-                val json = JSONObject(body)
-                if (config.serverMode == ServerMode.POWERFIN_PLUGIN) {
-                    json.optString("content").takeIf { it.isNotBlank() }
-                } else {
-                    convertJellyfinLyricsJsonToLrc(json)
-                }
+                val json = JSONObject(resp.body?.string().orEmpty())
+                convertJellyfinLyricsJsonToLrc(json)
             }
         } catch (_: Exception) {
             null
@@ -418,7 +765,7 @@ class JellyfinApiClient {
 
     fun scrobblePlayed(config: AppConfig, trackId: String, isFavorite: Boolean? = null) {
         val baseUrl = normalizeUrl(config.serverUrl)
-        val auth = buildAuthHeader(config.deviceId, config.accessToken)
+        val client = httpClientFor(config)
         runCatching {
             if (config.serverMode == ServerMode.POWERFIN_PLUGIN) {
                 val payload = JSONObject()
@@ -429,17 +776,17 @@ class JellyfinApiClient {
 
                 val req = Request.Builder()
                     .url("$baseUrl/Powerfin/scrobble")
-                    .header("Authorization", auth)
+                    .applyProxyAndAuthHeaders(config)
                     .post(payload.toString().toRequestBody(jsonMediaType))
                     .build()
-                httpClient.newCall(req).execute().close()
+                client.newCall(req).execute().close()
             } else {
                 val req = Request.Builder()
                     .url("$baseUrl/Users/${config.userId}/PlayedItems/$trackId")
-                    .header("Authorization", auth)
+                    .applyProxyAndAuthHeaders(config)
                     .post("".toRequestBody(jsonMediaType))
                     .build()
-                httpClient.newCall(req).execute().close()
+                client.newCall(req).execute().close()
             }
         }
     }
@@ -466,9 +813,14 @@ class JellyfinApiClient {
     }
 
     companion object {
+        private const val POWERFIN_PLUGIN_GUID_COMPACT = "d8f62a4b9c314e72b1a85e2c9f01a742"
+
         fun normalizeUrl(url: String): String {
             val trimmed = url.trim().trimEnd('/')
-            return if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+            if (trimmed.isEmpty()) return ""
+            return if (trimmed.startsWith("http://", ignoreCase = true) ||
+                trimmed.startsWith("https://", ignoreCase = true)
+            ) {
                 trimmed
             } else {
                 "https://$trimmed"
@@ -485,5 +837,102 @@ class JellyfinApiClient {
             "ape" -> "audio/x-ape"
             else -> "audio/mpeg"
         }
+    }
+}
+
+/**
+ * SocketFactory that establishes a TLS connection (with SNI & HTTPS hostname verification) to an
+ * HTTPS forward proxy endpoint before OkHttp issues HTTP requests or HTTPS CONNECT tunnels over it.
+ */
+private class ProxyTlsSocketFactory(
+    private val proxyHost: String
+) : SocketFactory() {
+    private val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
+
+    override fun createSocket(): Socket = ProxyTlsSocket(sslFactory, proxyHost)
+
+    override fun createSocket(host: String, port: Int): Socket =
+        ProxyTlsSocket(sslFactory, proxyHost).apply { connect(InetSocketAddress(host, port)) }
+
+    override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket =
+        ProxyTlsSocket(sslFactory, proxyHost).apply {
+            bind(InetSocketAddress(localHost, localPort))
+            connect(InetSocketAddress(host, port))
+        }
+
+    override fun createSocket(host: InetAddress, port: Int): Socket =
+        ProxyTlsSocket(sslFactory, proxyHost).apply { connect(InetSocketAddress(host, port)) }
+
+    override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket =
+        ProxyTlsSocket(sslFactory, proxyHost).apply {
+            bind(InetSocketAddress(localAddress, localPort))
+            connect(InetSocketAddress(address, port))
+        }
+}
+
+private class ProxyTlsSocket(
+    private val sslFactory: SSLSocketFactory,
+    private val proxyHost: String
+) : Socket() {
+    private val plainSocket = Socket()
+
+    @Volatile
+    private var tlsSocket: SSLSocket? = null
+
+    private fun active(): Socket = tlsSocket ?: plainSocket
+
+    override fun bind(bindpoint: SocketAddress?) {
+        plainSocket.bind(bindpoint)
+    }
+
+    override fun connect(endpoint: SocketAddress) = connect(endpoint, 0)
+
+    override fun connect(endpoint: SocketAddress, timeout: Int) {
+        plainSocket.connect(endpoint, timeout)
+        val port = (endpoint as? InetSocketAddress)?.port ?: 443
+        val cleanHost = proxyHost.trim().removePrefix("[").removeSuffix("]")
+        val ssl = sslFactory.createSocket(plainSocket, cleanHost, port, true) as SSLSocket
+        val params = ssl.sslParameters
+        if (cleanHost.isNotBlank() && !isIpAddressLiteral(cleanHost)) {
+            runCatching { params.serverNames = listOf(SNIHostName(cleanHost)) }
+            params.endpointIdentificationAlgorithm = "HTTPS"
+        }
+        ssl.sslParameters = params
+        ssl.startHandshake()
+        tlsSocket = ssl
+    }
+
+    override fun getInputStream(): InputStream = active().getInputStream()
+    override fun getOutputStream(): OutputStream = active().getOutputStream()
+    override fun setSoTimeout(timeout: Int) { active().soTimeout = timeout }
+    override fun getSoTimeout(): Int = active().soTimeout
+    override fun setTcpNoDelay(on: Boolean) { active().tcpNoDelay = on }
+    override fun getTcpNoDelay(): Boolean = active().tcpNoDelay
+    override fun setKeepAlive(on: Boolean) { active().keepAlive = on }
+    override fun getKeepAlive(): Boolean = active().keepAlive
+    override fun isClosed(): Boolean = active().isClosed
+    override fun isConnected(): Boolean = active().isConnected
+    override fun getInetAddress(): InetAddress? = active().inetAddress
+    override fun getPort(): Int = active().port
+    override fun getLocalAddress(): InetAddress = active().localAddress
+    override fun getLocalPort(): Int = active().localPort
+    override fun getRemoteSocketAddress(): SocketAddress? = active().remoteSocketAddress
+    override fun getLocalSocketAddress(): SocketAddress? = active().localSocketAddress
+    override fun shutdownInput() = active().shutdownInput()
+    override fun shutdownOutput() = active().shutdownOutput()
+
+    override fun close() {
+        val ssl = tlsSocket
+        if (ssl != null) {
+            ssl.close()
+        } else {
+            plainSocket.close()
+        }
+    }
+
+    private fun isIpAddressLiteral(host: String): Boolean {
+        if (host.contains(':')) return true // IPv6
+        val parts = host.split('.')
+        return parts.size == 4 && parts.all { p -> p.toIntOrNull()?.let { it in 0..255 } == true }
     }
 }

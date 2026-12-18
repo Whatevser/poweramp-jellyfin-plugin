@@ -1,5 +1,15 @@
 package com.powerfin.bridge.data
 
+enum class HttpScheme(val wireValue: String, val displayPrefix: String, val defaultPort: Int) {
+    HTTPS("https", "https://", 443),
+    HTTP("http", "http://", 80);
+
+    companion object {
+        fun fromWire(value: String?): HttpScheme =
+            entries.firstOrNull { it.wireValue.equals(value?.trim(), ignoreCase = true) } ?: HTTPS
+    }
+}
+
 enum class ServerMode(val wireValue: String, val label: String) {
     POWERFIN_PLUGIN("plugin", "Enhanced (Powerfin Plugin)"),
     STANDARD_JELLYFIN("standard", "Standard Jellyfin API");
@@ -17,6 +27,145 @@ enum class PlaybackStrategy(val wireValue: String, val label: String) {
     companion object {
         fun fromWire(value: String?): PlaybackStrategy =
             entries.firstOrNull { it.wireValue == value } ?: PROGRESSIVE_BURST_CACHE
+    }
+}
+
+enum class CachePolicy(val wireValue: String, val label: String, val description: String) {
+    FOREVER(
+        wireValue = "forever",
+        label = "Forever (Unlimited)",
+        description = "Keep every played song permanently on disk up to your full library."
+    ),
+    MAX_SIZE_GB(
+        wireValue = "size_gb",
+        label = "Size Limit (GB)",
+        description = "Keep offline songs up to a storage cap, evicting least-recently played tracks first."
+    ),
+    LAST_N_TRACKS(
+        wireValue = "last_n_tracks",
+        label = "Last Played Tracks",
+        description = "Keep only the N most recently played or cached songs, clearing older ones automatically."
+    );
+
+    companion object {
+        fun fromWire(value: String?): CachePolicy =
+            entries.firstOrNull { it.wireValue == value } ?: FOREVER
+    }
+}
+
+enum class PluginHealthState {
+    UNKNOWN,
+    HEALTHY,
+    NOT_INSTALLED,
+    ERROR
+}
+
+data class PluginDiagnostic(
+    val state: PluginHealthState = PluginHealthState.UNKNOWN,
+    val summary: String = "Not checked yet.",
+    val pluginVersion: String = "",
+    val capabilities: List<String> = emptyList(),
+    val debugDetails: String = ""
+)
+
+data class ParsedServerEndpoint(
+    val scheme: HttpScheme,
+    val host: String,
+    val port: String,
+    val basePath: String
+)
+
+object ServerUrlHelper {
+    const val DEFAULT_JELLYFIN_PORT = "8096"
+
+    fun buildUrl(
+        scheme: HttpScheme,
+        rawHost: String,
+        rawPort: String,
+        rawBasePath: String
+    ): String {
+        val host = rawHost.trim().trim('/')
+        if (host.isBlank()) return ""
+
+        val formattedHost = if (host.contains(':') && !host.startsWith("[")) "[$host]" else host
+        val cleanPort = rawPort.trim().filter { it.isDigit() }
+        val portNum = cleanPort.toIntOrNull()
+        val portSuffix = when {
+            portNum == null || portNum !in 1..65535 -> ""
+            portNum == scheme.defaultPort -> ""
+            else -> ":$portNum"
+        }
+
+        val cleanPath = rawBasePath.trim().trim('/').let { if (it.isEmpty()) "" else "/$it" }
+        return "${scheme.wireValue}://$formattedHost$portSuffix$cleanPath"
+    }
+
+    /**
+     * Parses either a full URL (e.g. https://music.example.com:8443/jellyfin) or a bare host/path
+     * into structured fields. Preserves [defaultPort] when no explicit scheme or port is given.
+     */
+    fun parseInput(
+        raw: String,
+        fallbackScheme: HttpScheme = HttpScheme.HTTPS,
+        fallbackPort: String = DEFAULT_JELLYFIN_PORT
+    ): ParsedServerEndpoint {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) {
+            return ParsedServerEndpoint(fallbackScheme, "", fallbackPort, "")
+        }
+
+        val hasExplicitScheme = trimmed.startsWith("http://", ignoreCase = true) ||
+            trimmed.startsWith("https://", ignoreCase = true)
+
+        val scheme = when {
+            trimmed.startsWith("http://", ignoreCase = true) -> HttpScheme.HTTP
+            trimmed.startsWith("https://", ignoreCase = true) -> HttpScheme.HTTPS
+            else -> fallbackScheme
+        }
+
+        val withoutScheme = trimmed
+            .removePrefix("https://").removePrefix("HTTPS://")
+            .removePrefix("http://").removePrefix("HTTP://")
+
+        val slashIdx = withoutScheme.indexOf('/')
+        val authority = (if (slashIdx >= 0) withoutScheme.substring(0, slashIdx) else withoutScheme).trim()
+        val path = (if (slashIdx >= 0) withoutScheme.substring(slashIdx) else "").trim().trimEnd('/')
+
+        var host = authority
+        var explicitPort: String? = null
+
+        if (authority.startsWith("[")) {
+            val closeIdx = authority.indexOf(']')
+            if (closeIdx > 0) {
+                host = authority.substring(0, closeIdx + 1)
+                val remainder = authority.substring(closeIdx + 1)
+                if (remainder.startsWith(":")) {
+                    explicitPort = remainder.removePrefix(":").filter { it.isDigit() }
+                }
+            }
+        } else {
+            val colonIdx = authority.lastIndexOf(':')
+            if (colonIdx > 0 && authority.indexOf(':') == colonIdx) {
+                val candidatePort = authority.substring(colonIdx + 1)
+                if (candidatePort.isNotEmpty() && candidatePort.all { it.isDigit() }) {
+                    host = authority.substring(0, colonIdx)
+                    explicitPort = candidatePort
+                }
+            }
+        }
+
+        val resolvedPort = when {
+            !explicitPort.isNullOrBlank() -> explicitPort
+            hasExplicitScheme -> "" // Explicit https://domain or http://domain implies standard 443/80 (reverse proxy)
+            else -> fallbackPort
+        }
+
+        return ParsedServerEndpoint(
+            scheme = scheme,
+            host = host.trim(),
+            port = resolvedPort,
+            basePath = if (path == "/") "" else path
+        )
     }
 }
 
@@ -58,24 +207,84 @@ data class LibraryStats(
     val cachedBytes: Long
 )
 
+data class CacheEvictionPreview(
+    val tracksToDelete: Int,
+    val bytesToFree: Long
+) {
+    val willDeleteAnything: Boolean
+        get() = tracksToDelete > 0
+}
+
+/**
+ * Persistent application configuration.
+ *
+ * IMPORTANT FOR HUMANS & AI AGENTS:
+ * Every stored property declared in this data class MUST be registered in [SettingsSchema.entries].
+ * Both SQLite persistence ([PowerfinDatabase]) and JSON export/import ([SettingsBackupCodec]) are
+ * driven exclusively by [SettingsSchema.entries], and `SettingsSchemaTest` in CI will fail the build
+ * if any property of [AppConfig] is missing from [SettingsSchema.entries].
+ */
 data class AppConfig(
-    val serverUrl: String = "",
+    // Structured server endpoint (supports reverse proxies with standard ports & base paths)
+    val serverScheme: HttpScheme = HttpScheme.HTTPS,
+    val serverHost: String = "",
+    val serverPort: String = ServerUrlHelper.DEFAULT_JELLYFIN_PORT,
+    val serverBasePath: String = "",
+
+    // Jellyfin account & session
     val serverName: String = "Jellyfin",
     val userId: String = "",
     val username: String = "",
+    val serverPassword: String = "",
     val accessToken: String = "",
     val deviceId: String = "",
+
+    // Detected server capabilities (runtime)
     val serverMode: ServerMode = ServerMode.STANDARD_JELLYFIN,
     val pluginVersion: String = "",
-    val cacheUnlimited: Boolean = true,
+
+    // Cache & playback settings
+    val cachePolicy: CachePolicy = CachePolicy.FOREVER,
     val maxCacheGb: Int = 32,
+    val maxCachedTracks: Int = 100,
     val playbackStrategy: PlaybackStrategy = PlaybackStrategy.PROGRESSIVE_BURST_CACHE,
     val preferredCodec: String = "original",
     val preferredBitrateKbps: Int = 192,
     val precacheNextCount: Int = 2,
+
+    // Forward proxy (supports both HTTP and HTTPS proxy endpoints + HTTP Basic auth)
+    val forwardProxyEnabled: Boolean = false,
+    val forwardProxyScheme: HttpScheme = HttpScheme.HTTP,
+    val forwardProxyHost: String = "",
+    val forwardProxyPort: Int = 8080,
+    val forwardProxyUsername: String = "",
+    val forwardProxyPassword: String = "",
+
+    // Reverse proxy optional authentication / custom header
+    val reverseProxyBasicUsername: String = "",
+    val reverseProxyBasicPassword: String = "",
+    val reverseProxyHeaderName: String = "",
+    val reverseProxyHeaderValue: String = "",
+
+    // Sync state (runtime)
     val lastSyncCursor: String = "",
     val lastSyncEpochMs: Long = 0L
 ) {
+    val serverUrl: String
+        get() = ServerUrlHelper.buildUrl(serverScheme, serverHost, serverPort, serverBasePath)
+
     val isConfigured: Boolean
         get() = serverUrl.isNotBlank() && userId.isNotBlank() && accessToken.isNotBlank()
+
+    val cacheUnlimited: Boolean
+        get() = cachePolicy == CachePolicy.FOREVER
+
+    /**
+     * True whenever traffic must pass through Powerfin's OkHttp stack (forward proxy or
+     * reverse-proxy auth headers that Poweramp's direct stream client cannot supply).
+     */
+    val requiresPowerfinNetworkProxy: Boolean
+        get() = (forwardProxyEnabled && forwardProxyHost.isNotBlank()) ||
+            reverseProxyBasicUsername.isNotBlank() ||
+            reverseProxyHeaderName.isNotBlank()
 }

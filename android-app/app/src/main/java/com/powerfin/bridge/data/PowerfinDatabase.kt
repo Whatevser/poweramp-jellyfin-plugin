@@ -76,15 +76,25 @@ class PowerfinDatabase private constructor(context: Context) :
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        // Initial schema version 1
+        // Schema version 1; new settings live in the key-value `settings` table via SettingsSchema.
     }
 
-    // --- Settings ---
+    // --- Settings (driven exclusively by SettingsSchema.entries) ---
 
     fun getSetting(key: String, defaultValue: String = ""): String {
         readableDatabase.rawQuery("SELECT value FROM settings WHERE key = ?", arrayOf(key)).use { c ->
             return if (c.moveToFirst()) c.getString(0) else defaultValue
         }
+    }
+
+    private fun getAllSettingsMap(): Map<String, String> {
+        val map = HashMap<String, String>()
+        readableDatabase.rawQuery("SELECT key, value FROM settings", null).use { c ->
+            while (c.moveToNext()) {
+                map[c.getString(0)] = c.getString(1)
+            }
+        }
+        return map
     }
 
     fun putSetting(key: String, value: String) {
@@ -96,51 +106,71 @@ class PowerfinDatabase private constructor(context: Context) :
     }
 
     fun loadConfig(): AppConfig {
-        var deviceId = getSetting("device_id")
-        if (deviceId.isBlank()) {
-            deviceId = "powerfin-" + UUID.randomUUID().toString().replace("-", "").take(16)
-            putSetting("device_id", deviceId)
+        val stored = getAllSettingsMap()
+        var config = AppConfig()
+
+        for (spec in SettingsSchema.entries) {
+            val raw = stored[spec.dbKey]
+            val decoded = when {
+                raw == null -> spec.defaultValue
+                spec.security == StorageSecurity.ENCRYPTED -> KeystoreCrypto.decrypt(raw)
+                else -> raw
+            }
+            config = spec.write(config, decoded)
         }
-        return AppConfig(
-            serverUrl = getSetting("server_url"),
-            serverName = getSetting("server_name", "Jellyfin"),
-            userId = getSetting("user_id"),
-            username = getSetting("username"),
-            accessToken = KeystoreCrypto.decrypt(getSetting("access_token")),
-            deviceId = deviceId,
-            serverMode = ServerMode.fromWire(getSetting("server_mode")),
-            pluginVersion = getSetting("plugin_version"),
-            cacheUnlimited = getSetting("cache_unlimited", "true") == "true",
-            maxCacheGb = getSetting("max_cache_gb", "32").toIntOrNull() ?: 32,
-            playbackStrategy = PlaybackStrategy.fromWire(getSetting("playback_strategy")),
-            preferredCodec = getSetting("preferred_codec", "original"),
-            preferredBitrateKbps = getSetting("preferred_bitrate_kbps", "192").toIntOrNull() ?: 192,
-            precacheNextCount = getSetting("precache_next_count", "2").toIntOrNull() ?: 2,
-            lastSyncCursor = getSetting("last_sync_cursor"),
-            lastSyncEpochMs = getSetting("last_sync_epoch_ms", "0").toLongOrNull() ?: 0L
-        )
+
+        // Seamless migration from earlier installs that stored flat `server_url` / `cache_unlimited`.
+        if (config.serverHost.isBlank()) {
+            val legacyUrl = stored["server_url"].orEmpty()
+            if (legacyUrl.isNotBlank()) {
+                val parsed = ServerUrlHelper.parseInput(legacyUrl)
+                config = config.copy(
+                    serverScheme = parsed.scheme,
+                    serverHost = parsed.host,
+                    serverPort = parsed.port,
+                    serverBasePath = parsed.basePath
+                )
+            }
+        }
+        if (!stored.containsKey("cache_policy") && stored.containsKey("cache_unlimited")) {
+            val unlimited = stored["cache_unlimited"] == "true"
+            config = config.copy(
+                cachePolicy = if (unlimited) CachePolicy.FOREVER else CachePolicy.MAX_SIZE_GB
+            )
+        }
+
+        if (config.deviceId.isBlank()) {
+            val newId = "powerfin-" + UUID.randomUUID().toString().replace("-", "").take(16)
+            putSetting("device_id", newId)
+            config = config.copy(deviceId = newId)
+        }
+
+        return config
     }
 
     fun saveConfig(config: AppConfig) {
+        val effective = if (config.deviceId.isBlank()) {
+            config.copy(deviceId = "powerfin-" + UUID.randomUUID().toString().replace("-", "").take(16))
+        } else {
+            config
+        }
+
         val db = writableDatabase
         db.beginTransaction()
         try {
-            putSetting("server_url", config.serverUrl.trimEnd('/'))
-            putSetting("server_name", config.serverName)
-            putSetting("user_id", config.userId)
-            putSetting("username", config.username)
-            putSetting("access_token", KeystoreCrypto.encrypt(config.accessToken))
-            putSetting("device_id", config.deviceId)
-            putSetting("server_mode", config.serverMode.wireValue)
-            putSetting("plugin_version", config.pluginVersion)
-            putSetting("cache_unlimited", config.cacheUnlimited.toString())
-            putSetting("max_cache_gb", config.maxCacheGb.toString())
-            putSetting("playback_strategy", config.playbackStrategy.wireValue)
-            putSetting("preferred_codec", config.preferredCodec)
-            putSetting("preferred_bitrate_kbps", config.preferredBitrateKbps.toString())
-            putSetting("precache_next_count", config.precacheNextCount.toString())
-            putSetting("last_sync_cursor", config.lastSyncCursor)
-            putSetting("last_sync_epoch_ms", config.lastSyncEpochMs.toString())
+            val cv = ContentValues()
+            for (spec in SettingsSchema.entries) {
+                val plain = spec.read(effective)
+                val toStore = if (spec.security == StorageSecurity.ENCRYPTED) {
+                    KeystoreCrypto.encrypt(plain)
+                } else {
+                    plain
+                }
+                cv.clear()
+                cv.put("key", spec.dbKey)
+                cv.put("value", toStore)
+                db.insertWithOnConflict("settings", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            }
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -154,12 +184,14 @@ class PowerfinDatabase private constructor(context: Context) :
         db.beginTransaction()
         try {
             val existingCache = HashMap<String, Triple<Boolean, String?, Long>>()
+            val existingAccess = HashMap<String, Long>()
             val existingLyrics = HashMap<String, String?>()
-            db.rawQuery("SELECT id, is_cached, cached_path, cached_size, lyrics FROM tracks", null).use { c ->
+            db.rawQuery("SELECT id, is_cached, cached_path, cached_size, lyrics, last_accessed_ms FROM tracks", null).use { c ->
                 while (c.moveToNext()) {
                     val id = c.getString(0)
                     existingCache[id] = Triple(c.getInt(1) == 1, c.getString(2), c.getLong(3))
                     existingLyrics[id] = c.getString(4)
+                    existingAccess[id] = c.getLong(5)
                 }
             }
 
@@ -180,6 +212,7 @@ class PowerfinDatabase private constructor(context: Context) :
             for (t in tracks) {
                 val prevCache = existingCache[t.id]
                 val prevLyrics = existingLyrics[t.id]
+                val prevAccess = existingAccess[t.id] ?: 0L
                 cv.clear()
                 cv.put("id", t.id)
                 cv.put("title", t.title)
@@ -208,7 +241,7 @@ class PowerfinDatabase private constructor(context: Context) :
                 cv.put("is_cached", if (prevCache?.first == true) 1 else 0)
                 if (prevCache?.second != null) cv.put("cached_path", prevCache.second) else cv.putNull("cached_path")
                 cv.put("cached_size", prevCache?.third ?: 0L)
-                cv.put("last_accessed_ms", System.currentTimeMillis())
+                cv.put("last_accessed_ms", if (prevAccess > 0L) prevAccess else System.currentTimeMillis())
 
                 db.insertWithOnConflict("tracks", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
             }
@@ -317,7 +350,7 @@ class PowerfinDatabase private constructor(context: Context) :
     fun getLeastRecentlyUsedCachedTracks(): List<TrackEntity> {
         val list = ArrayList<TrackEntity>()
         readableDatabase.rawQuery(
-            "SELECT * FROM tracks WHERE is_cached = 1 ORDER BY last_accessed_ms ASC",
+            "SELECT * FROM tracks WHERE is_cached = 1 ORDER BY last_accessed_ms ASC, id ASC",
             null
         ).use { c ->
             while (c.moveToNext()) list.add(c.toTrackEntity())

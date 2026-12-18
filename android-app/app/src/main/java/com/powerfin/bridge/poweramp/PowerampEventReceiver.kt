@@ -38,6 +38,7 @@ class PowerampEventReceiver : BroadcastReceiver() {
                 }
 
                 val currentTrack = db.findTrackByTitleAndArtist(title, artist) ?: return@execute
+                db.touchTrackAccess(currentTrack.id)
                 db.putSetting(KEY_LAST_PLAYING_ID, currentTrack.id)
                 db.putSetting(KEY_LAST_PLAYING_TS, now.toString())
 

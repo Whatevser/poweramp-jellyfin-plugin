@@ -9,6 +9,8 @@ import android.os.storage.StorageManager
 import android.system.ErrnoException
 import android.system.OsConstants
 import com.powerfin.bridge.data.AppConfig
+import com.powerfin.bridge.data.CacheEvictionPreview
+import com.powerfin.bridge.data.CachePolicy
 import com.powerfin.bridge.data.PowerfinDatabase
 import com.powerfin.bridge.data.TrackEntity
 import com.powerfin.bridge.network.JellyfinApiClient
@@ -23,7 +25,10 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Manages Powerfin's persistent "forever" audio & cover cache.
+ * Manages Powerfin's persistent audio & cover cache with configurable retention policies:
+ *  - FOREVER: keep all played/downloaded songs permanently.
+ *  - MAX_SIZE_GB: cap total disk usage and evict least-recently played songs.
+ *  - LAST_N_TRACKS: retain only the most recently played/cached N songs.
  *
  * CRITICAL ANDROID DETAIL:
  * Never stores permanent audio inside context.cacheDir (which Android silently evicts under
@@ -68,6 +73,61 @@ class TrackCacheManager(private val context: Context) {
         }
         if (!config.isConfigured) return null
         return if (api.downloadCover(config, albumId, coverFile)) coverFile else null
+    }
+
+    /**
+     * Computes which currently cached tracks would be evicted if [candidateConfig] is applied.
+     * Used by the UI to warn the user before applying tighter cache limits or importing settings.
+     */
+    fun computeTracksToEvict(candidateConfig: AppConfig): List<TrackEntity> {
+        return when (candidateConfig.cachePolicy) {
+            CachePolicy.FOREVER -> emptyList()
+
+            CachePolicy.MAX_SIZE_GB -> {
+                val maxBytes = candidateConfig.maxCacheGb.toLong().coerceAtLeast(1L) * 1024L * 1024L * 1024L
+                val lruTracks = db.getLeastRecentlyUsedCachedTracks()
+                var currentBytes = lruTracks.sumOf { it.cachedSize }
+                val toEvict = ArrayList<TrackEntity>()
+                for (track in lruTracks) {
+                    if (currentBytes <= maxBytes) break
+                    toEvict.add(track)
+                    currentBytes -= track.cachedSize
+                }
+                toEvict
+            }
+
+            CachePolicy.LAST_N_TRACKS -> {
+                val maxTracks = candidateConfig.maxCachedTracks.coerceAtLeast(1)
+                val lruTracks = db.getLeastRecentlyUsedCachedTracks()
+                val excess = lruTracks.size - maxTracks
+                if (excess <= 0) emptyList() else lruTracks.take(excess)
+            }
+        }
+    }
+
+    fun previewEviction(candidateConfig: AppConfig): CacheEvictionPreview {
+        val victims = computeTracksToEvict(candidateConfig)
+        return CacheEvictionPreview(
+            tracksToDelete = victims.size,
+            bytesToFree = victims.sumOf { it.cachedSize }
+        )
+    }
+
+    /**
+     * Returns true when bulk downloading should stop because the active cache cap is already full.
+     */
+    fun isCacheCapReached(config: AppConfig): Boolean {
+        val stats = db.getStats()
+        return when (config.cachePolicy) {
+            CachePolicy.FOREVER -> false
+            CachePolicy.MAX_SIZE_GB -> {
+                val maxBytes = config.maxCacheGb.toLong().coerceAtLeast(1L) * 1024L * 1024L * 1024L
+                stats.cachedBytes >= maxBytes
+            }
+            CachePolicy.LAST_N_TRACKS -> {
+                stats.cachedTracks >= config.maxCachedTracks.coerceAtLeast(1)
+            }
+        }
     }
 
     /**
@@ -117,7 +177,7 @@ class TrackCacheManager(private val context: Context) {
 
     /**
      * Downloads a track completely in the background (used for next-track pre-caching,
-     * direct-stream parallel caching, and "Download Entire Library" bulk offline mode).
+     * direct-stream parallel caching, and "Cache All" bulk offline mode).
      */
     fun downloadTrackToForeverCache(track: TrackEntity): Boolean {
         if (getCachedAudioFile(track) != null) return true
@@ -134,7 +194,7 @@ class TrackCacheManager(private val context: Context) {
 
             return try {
                 val request = api.buildAudioRequest(config, track)
-                api.httpClient.newCall(request).execute().use { resp ->
+                api.httpClientFor(config).newCall(request).execute().use { resp ->
                     if (!resp.isSuccessful) return false
                     val body = resp.body ?: return false
                     FileOutputStream(tmpFile).use { out ->
@@ -170,20 +230,15 @@ class TrackCacheManager(private val context: Context) {
         }
     }
 
-    fun enforceCacheCapIfEnabled(config: AppConfig) {
-        if (config.cacheUnlimited) return
-        val maxBytes = config.maxCacheGb.toLong().coerceAtLeast(1L) * 1024L * 1024L * 1024L
-        val cachedTracks = db.getLeastRecentlyUsedCachedTracks()
-        var currentBytes = cachedTracks.sumOf { it.cachedSize }
-
-        for (track in cachedTracks) {
-            if (currentBytes <= maxBytes) break
+    fun enforceCacheCapIfEnabled(config: AppConfig): Int {
+        val victims = computeTracksToEvict(config)
+        for (track in victims) {
             track.cachedPath?.let { path ->
                 runCatching { File(path).delete() }
             }
             db.markTrackUncached(track.id)
-            currentBytes -= track.cachedSize
         }
+        return victims.size
     }
 
     fun clearAllCachedAudio() {
@@ -212,7 +267,7 @@ class TrackCacheManager(private val context: Context) {
  * Immediately downloads the entire audio file at maximum network speed into [partFile],
  * serving Poweramp's read/seek calls directly out of [partFile] as bytes arrive.
  * Once 100% downloaded (typically 1-3s), atomically commits [partFile] -> [finalFile]
- * so the track is permanently cached for every future play.
+ * so the track is permanently cached according to the active CachePolicy.
  */
 private class ProgressiveCacheProxyCallback(
     private val api: JellyfinApiClient,
@@ -240,7 +295,7 @@ private class ProgressiveCacheProxyCallback(
         TrackCacheManager.burstExecutor.execute {
             try {
                 val request = api.buildAudioRequest(config, track)
-                api.httpClient.newCall(request).execute().use { resp ->
+                api.httpClientFor(config).newCall(request).execute().use { resp ->
                     if (!resp.isSuccessful) {
                         markFailure()
                         return@execute
@@ -361,7 +416,6 @@ private class ProgressiveCacheProxyCallback(
     private fun ensureReader(file: File): RandomAccessFile {
         val current = readerFile
         if (current != null) {
-            // If file moved from .part to finalFile, reopen seamlessly
             if (file == finalFile && partFile.exists().not()) {
                 runCatching { current.close() }
                 val fresh = RandomAccessFile(file, "r")

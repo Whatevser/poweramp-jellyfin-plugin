@@ -226,8 +226,9 @@ class PowerfinDocumentsProvider : DocumentsProvider() {
                 val track = db.getTrackById(trackId) ?: return null
                 val config = db.loadConfig()
 
-                // If already cached on disk, tell Poweramp to open via local file descriptor instead
-                if (cacheManager.getCachedAudioFile(track) != null) {
+                // If already cached on disk OR a forward/reverse proxy requires Powerfin's OkHttp client,
+                // tell Poweramp to open via Powerfin's local/proxy ParcelFileDescriptor instead.
+                if (cacheManager.getCachedAudioFile(track) != null || config.requiresPowerfinNetworkProxy) {
                     return null
                 }
 
@@ -239,7 +240,7 @@ class PowerfinDocumentsProvider : DocumentsProvider() {
                     putString(PowerampTrackProviderConsts.EXTRA_URL, streamUrl)
                     putString(
                         PowerampTrackProviderConsts.EXTRA_HEADERS,
-                        "Authorization: ${api.buildAuthHeader(config.deviceId, config.accessToken)}"
+                        "Authorization: ${api.buildJellyfinAuthValue(config.deviceId, config.accessToken)}"
                     )
                 }
             }
@@ -303,7 +304,9 @@ class PowerfinDocumentsProvider : DocumentsProvider() {
     ) {
         val config = db.loadConfig()
         val isCached = cacheManager.getCachedAudioFile(track) != null
-        val useDynamicUrl = !isCached && config.playbackStrategy == PlaybackStrategy.DIRECT_STREAM_PLUS_CACHE
+        val useDynamicUrl = !isCached &&
+            !config.requiresPowerfinNetworkProxy &&
+            config.playbackStrategy == PlaybackStrategy.DIRECT_STREAM_PLUS_CACHE
 
         val docFlags = if (track.hasCover) Document.FLAG_SUPPORTS_THUMBNAIL else 0
         val trackAlt = (track.discNumber.coerceAtLeast(1) * 1000) + track.trackNumber.coerceAtLeast(0)

@@ -147,6 +147,8 @@ class FullLibraryCacheWorker(
 
         for (id in uncachedIds) {
             if (isStopped) break
+            val cfg = db.loadConfig()
+            if (cache.isCacheCapReached(cfg)) break
             val track = db.getTrackById(id) ?: continue
             cache.downloadTrackToForeverCache(track)
         }
