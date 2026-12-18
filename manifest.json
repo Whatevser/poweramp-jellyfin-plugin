@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "1.0.2.0",
+        "changelog": "feat: combined plugin+APK releases, MB cache cap (32k), reverse proxy toggle, login spoiler, and clean port UI",
+        "targetAbi": "12.4.0.0",
+        "sourceUrl": "https://github.com/Whatevser/poweramp-jellyfin-plugin/releases/download/plugin-v1.0.2/Jellyfin.Plugin.Powerfin_1.0.2.0.zip",
+        "checksum": "aa9a8381f9d6064fe20d3e4ab0d94af1",
+        "timestamp": "2026-12-18T08:24:56Z"
+      },
+      {
         "version": "1.0.1.0",
         "changelog": "feat: split CI workflows, add cache policies/warnings, proxy support, plugin diagnostics, and schema-enforced settings backup",
         "targetAbi": "12.4.0.0",
