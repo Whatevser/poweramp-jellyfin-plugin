@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "1.0.3.0",
+        "changelog": "perf(android): fix scan bottleneck, enable R8/resource shrinking, remove unused icon pack, and split arm64-v8a/armeabi-v7a APKs",
+        "targetAbi": "12.4.0.0",
+        "sourceUrl": "https://github.com/Whatevser/poweramp-jellyfin-plugin/releases/download/plugin-v1.0.3/Jellyfin.Plugin.Powerfin_1.0.3.0.zip",
+        "checksum": "59e2dcafb25641610968ce9d8f7d8a4f",
+        "timestamp": "2026-12-18T09:20:08Z"
+      },
+      {
         "version": "1.0.2.0",
         "changelog": "feat: combined plugin+APK releases, MB cache cap (32k), reverse proxy toggle, login spoiler, and clean port UI",
         "targetAbi": "12.4.0.0",
