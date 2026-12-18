@@ -97,7 +97,6 @@ import com.powerfin.bridge.data.ServerUrlHelper
 import com.powerfin.bridge.data.SettingsBackupCodec
 import com.powerfin.bridge.data.TrackEntity
 import com.powerfin.bridge.network.JellyfinApiClient
-import com.powerfin.bridge.oem.OemBatterySettingsHelper
 import com.powerfin.bridge.provider.PowerampScannerHelper
 import com.powerfin.bridge.workers.CoverArtCacheWorker
 import com.powerfin.bridge.workers.FullLibraryCacheWorker
@@ -229,7 +228,6 @@ private fun PowerfinScreen() {
     var statusMessage by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
-    val detectedOem = remember { OemBatterySettingsHelper.detectCurrentOem() }
 
     fun showNotice(message: String) {
         statusMessage = message
@@ -1784,15 +1782,23 @@ private fun PowerfinScreen() {
                             Text("Rescan Poweramp")
                         }
                     }
-                    // Experimental isolated OEM power menu shortcut (see oem/OemBatterySettingsHelper.kt)
                     OutlinedButton(
                         onClick = {
-                            val result = OemBatterySettingsHelper.openAppPowerSettings(context)
-                            showNotice(result.message)
+                            val opened = runCatching {
+                                val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                    data = Uri.fromParts("package", context.packageName, null)
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                                context.startActivity(intent)
+                                true
+                            }.getOrDefault(false)
+                            if (!opened) {
+                                showNotice("Could not open System App Settings.")
+                            }
                         },
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("${detectedOem.displayName} Power Menu (Beta)")
+                        Text("System App Settings")
                     }
                     OutlinedButton(
                         onClick = {

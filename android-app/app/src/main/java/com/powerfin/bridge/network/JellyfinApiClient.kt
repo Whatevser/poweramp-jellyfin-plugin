@@ -129,7 +129,7 @@ class JellyfinApiClient {
 
     fun buildJellyfinAuthValue(deviceId: String, accessToken: String? = null): String {
         val safeDevice = (Build.MODEL ?: "Android").replace("\"", "").ifBlank { "Android" }
-        val base = """MediaBrowser Client="Powerfin", Device="$safeDevice", DeviceId="$deviceId", Version="1.1.2""""
+        val base = """MediaBrowser Client="Powerfin", Device="$safeDevice", DeviceId="$deviceId", Version="1.1.3""""
         return if (!accessToken.isNullOrBlank()) """$base, Token="$accessToken"""" else base
     }
 
