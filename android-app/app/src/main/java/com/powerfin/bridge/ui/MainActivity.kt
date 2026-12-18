@@ -290,7 +290,12 @@ private fun PowerfinScreen() {
     }
 
     fun notifyProviderChanged(forceRescan: Boolean = false, cause: String = "powerfin_ui_update") {
-        PowerampScannerHelper.notifyCacheChanged(context, forceRescan = forceRescan, cause = cause)
+        PowerampScannerHelper.notifyCacheChanged(
+            context = context,
+            forceRescan = forceRescan,
+            cause = cause,
+            preferActivity = forceRescan
+        )
     }
 
     fun runPluginCheck(targetConfig: AppConfig = config) {

@@ -363,7 +363,7 @@ class TrackCacheManager(private val context: Context) {
                 db.markTrackCached(track.id, committedFile.absolutePath, committedFile.length())
                 enforceCacheCapIfEnabled(db.loadConfig())
                 runCatching { getCoverFileForTrack(config, track, allowNetwork = true) }
-                PowerampScannerHelper.notifyCacheChanged(appContext, forceRescan = false, cause = "track_cached")
+                PowerampScannerHelper.notifyCacheChanged(appContext, forceRescan = true, cause = "track_cached")
             }
         )
 
@@ -417,7 +417,7 @@ class TrackCacheManager(private val context: Context) {
 
                 // Always cache album/track cover alongside the audio file
                 runCatching { getCoverFileForTrack(config, track, allowNetwork = true) }
-                PowerampScannerHelper.notifyCacheChanged(appContext, forceRescan = false, cause = "track_downloaded")
+                PowerampScannerHelper.notifyCacheChanged(appContext, forceRescan = true, cause = "track_downloaded")
                 true
             } catch (_: Exception) {
                 tmpFile.delete()

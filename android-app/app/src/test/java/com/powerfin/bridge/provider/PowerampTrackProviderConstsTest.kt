@@ -28,5 +28,6 @@ class PowerampTrackProviderConstsTest {
         assertEquals("com.maxmpz.audioplayer:rescan", PowerampTrackProviderConsts.CALL_RESCAN)
         assertEquals("com.maxmpz.audioplayer:get_dir_metadata", PowerampTrackProviderConsts.CALL_GET_DIR_METADATA)
         assertEquals("ancestors", PowerampTrackProviderConsts.EXTRA_ANCESTORS)
+        assertEquals(" [Cached]", PowerampTrackProviderConsts.OFFLINE_TITLE_SUFFIX)
     }
 }
