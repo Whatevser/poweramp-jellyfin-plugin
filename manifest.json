@@ -6,6 +6,15 @@
     "overview": "Companion Jellyfin 12.x plugin for Poweramp Track Provider integration.",
     "owner": "powerfin",
     "category": "General",
-    "versions": []
+    "versions": [
+      {
+        "version": "1.1.0.0",
+        "changelog": "Powerfin Bridge 1.1.0.0 — delta sync and cached byte-range transcoding",
+        "targetAbi": "12.4.0.0",
+        "sourceUrl": "https://github.com/Whatevser/poweramp-jellyfin-plugin/releases/download/v1.1/Jellyfin.Plugin.Powerfin_1.1.0.0.zip",
+        "checksum": "dd5ab3524709d3a513f49fac9bfb6d2d",
+        "timestamp": "2026-12-18T11:49:41Z"
+      }
+    ]
   }
 ]
