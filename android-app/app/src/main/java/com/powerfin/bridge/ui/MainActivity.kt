@@ -96,7 +96,10 @@ import com.powerfin.bridge.provider.PowerampScannerHelper
 import com.powerfin.bridge.workers.CoverArtCacheWorker
 import com.powerfin.bridge.workers.FullLibraryCacheWorker
 import com.powerfin.bridge.workers.LibrarySyncWorker
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.DecimalFormat
@@ -207,6 +210,12 @@ private fun PowerfinScreen() {
     // Plugin diagnostics (TODO #6)
     var pluginDiag by remember { mutableStateOf(PluginDiagnostic()) }
     var checkingPlugin by remember { mutableStateOf(false) }
+
+    // Jellyfin server library rescan state
+    var jellyfinRescanning by remember { mutableStateOf(false) }
+    var jellyfinRescanLabel by remember { mutableStateOf("") }
+    var jellyfinRescanProgress by remember { mutableStateOf<Float?>(null) }
+    var jellyfinRescanJob by remember { mutableStateOf<Job?>(null) }
 
     // Settings Backup & Restore (TODO #7)
     var exportIncludeCredentials by remember { mutableStateOf(true) }
@@ -324,6 +333,114 @@ private fun PowerfinScreen() {
             pluginDiag = diag
             refreshState()
         }
+    }
+
+    fun startJellyfinRescan() {
+        if (busy || jellyfinRescanning || !config.isConfigured) return
+        jellyfinRescanning = true
+        jellyfinRescanProgress = null
+        jellyfinRescanLabel = "Requesting Jellyfin music library scan..."
+        val job = scope.launch {
+            try {
+                val current = withContext(Dispatchers.IO) {
+                    buildDraftConfig(db.loadConfig()).also { db.saveConfig(it) }
+                }
+
+                val scannedLibs = withContext(Dispatchers.IO) {
+                    api.triggerLibraryRescan(current)
+                }
+                val targetLabel = if (scannedLibs.isNotEmpty()) {
+                    scannedLibs.joinToString(", ") { it.name }
+                } else {
+                    "Music library"
+                }
+                val targetIds = scannedLibs.map { it.id }.toSet()
+
+                jellyfinRescanLabel = "Scanning '$targetLabel' on Jellyfin..."
+                delay(800L)
+
+                var sawActive = false
+                var consecutiveIdle = 0
+                val maxPolls = 250 // ~5 minutes max wait
+                for (poll in 0 until maxPolls) {
+                    val progresses = withContext(Dispatchers.IO) {
+                        api.fetchLibraryRefreshProgress(current, targetIds)
+                    }
+                    if (progresses == null) {
+                        jellyfinRescanLabel = "Jellyfin scan started for '$targetLabel' — waiting briefly before syncing..."
+                        delay(3000L)
+                        break
+                    }
+
+                    val activeEntries = progresses.filter { it.isActive }
+                    if (activeEntries.isNotEmpty()) {
+                        sawActive = true
+                        consecutiveIdle = 0
+                        val numericPcts = activeEntries.mapNotNull { it.progressPercent }
+                        if (numericPcts.isNotEmpty()) {
+                            val avgPct = numericPcts.average().toFloat().coerceIn(0f, 100f)
+                            jellyfinRescanProgress = avgPct / 100f
+                            jellyfinRescanLabel = "Scanning '$targetLabel' on Jellyfin (${avgPct.toInt()}%)..."
+                        } else {
+                            jellyfinRescanProgress = null
+                            jellyfinRescanLabel = "Scanning '$targetLabel' on Jellyfin..."
+                        }
+                    } else {
+                        consecutiveIdle++
+                        if (sawActive || consecutiveIdle >= 4) {
+                            break
+                        }
+                        jellyfinRescanLabel = "Waiting for Jellyfin scan of '$targetLabel'..."
+                    }
+                    delay(1200L)
+                }
+
+                jellyfinRescanProgress = null
+                jellyfinRescanLabel = "Jellyfin scan finished — syncing new files into Powerfin..."
+
+                val (beforeCount, afterCount, outcome) = withContext(Dispatchers.IO) {
+                    val before = db.getStats().totalTracks
+                    val syncOutcome = api.syncLibrary(current, forceFull = true) { tracks, replaceAll, deleted ->
+                        db.upsertTracksPreservingCache(tracks, replaceAll, deleted)
+                    }
+                    db.saveConfig(
+                        current.copy(
+                            serverMode = if (syncOutcome.usedPlugin) ServerMode.POWERFIN_PLUGIN else ServerMode.STANDARD_JELLYFIN,
+                            pluginVersion = syncOutcome.pluginDiagnostic?.pluginVersion ?: current.pluginVersion,
+                            lastSyncCursor = syncOutcome.newCursor.ifBlank { current.lastSyncCursor },
+                            lastSyncEpochMs = System.currentTimeMillis()
+                        )
+                    )
+                    if (current.autoCacheAlbumArt) {
+                        CoverArtCacheWorker.enqueue(context)
+                    }
+                    val after = db.getStats().totalTracks
+                    Triple(before, after, syncOutcome)
+                }
+
+                outcome.pluginDiagnostic?.let { pluginDiag = it }
+                notifyProviderChanged(forceRescan = true, cause = "jellyfin_rescan_sync")
+
+                val diff = afterCount - beforeCount
+                val diffSummary = when {
+                    diff > 0 -> "+$diff new track${if (diff == 1) "" else "s"} ($afterCount total)"
+                    diff < 0 -> "${-diff} track${if (diff == -1) "" else "s"} removed ($afterCount total)"
+                    else -> "$afterCount tracks up to date"
+                }
+                statusMessage = "Jellyfin rescanned '$targetLabel' — $diffSummary."
+            } catch (_: CancellationException) {
+                statusMessage = "Stopped waiting for Jellyfin scan (scan continues on server; tap Sync Now when finished)."
+            } catch (ex: Exception) {
+                statusMessage = ex.message ?: "Jellyfin rescan failed."
+            } finally {
+                jellyfinRescanning = false
+                jellyfinRescanLabel = ""
+                jellyfinRescanProgress = null
+                jellyfinRescanJob = null
+                refreshState()
+            }
+        }
+        jellyfinRescanJob = job
     }
 
     /**
@@ -944,11 +1061,12 @@ private fun PowerfinScreen() {
 
                     if (config.isConfigured) {
                         Row(
-                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Button(
-                                enabled = !busy,
+                                enabled = !busy && !jellyfinRescanning,
+                                modifier = Modifier.weight(1f),
                                 onClick = {
                                     busy = true
                                     statusMessage = "Syncing library..."
@@ -990,6 +1108,43 @@ private fun PowerfinScreen() {
                                 }
                             ) {
                                 Text("Sync Now")
+                            }
+
+                            OutlinedButton(
+                                enabled = !busy && !jellyfinRescanning,
+                                modifier = Modifier.weight(1f),
+                                onClick = { startJellyfinRescan() }
+                            ) {
+                                Text(if (jellyfinRescanning) "Scanning..." else "Rescan Jellyfin")
+                            }
+                        }
+
+                        if (jellyfinRescanning) {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = jellyfinRescanLabel.ifBlank { "Scanning Jellyfin library..." },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    TextButton(onClick = { jellyfinRescanJob?.cancel() }) {
+                                        Text("Stop", color = MaterialTheme.colorScheme.error)
+                                    }
+                                }
+                                val pct = jellyfinRescanProgress
+                                if (pct != null) {
+                                    LinearProgressIndicator(
+                                        progress = { pct },
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                } else {
+                                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                }
                             }
                         }
                     }

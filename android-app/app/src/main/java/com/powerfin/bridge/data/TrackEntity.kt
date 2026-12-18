@@ -62,6 +62,23 @@ enum class PluginHealthState {
     ERROR
 }
 
+data class JellyfinLibrary(
+    val id: String,
+    val name: String,
+    val collectionType: String = "music"
+)
+
+data class JellyfinScanProgress(
+    val libraryId: String,
+    val libraryName: String,
+    val status: String,
+    val progressPercent: Float?
+) {
+    val isActive: Boolean
+        get() = status.equals("Active", ignoreCase = true) ||
+            status.equals("Queued", ignoreCase = true)
+}
+
 data class PluginDiagnostic(
     val state: PluginHealthState = PluginHealthState.UNKNOWN,
     val summary: String = "Not checked yet.",

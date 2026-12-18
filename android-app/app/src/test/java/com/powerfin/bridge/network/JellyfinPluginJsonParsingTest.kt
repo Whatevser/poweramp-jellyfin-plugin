@@ -1,8 +1,10 @@
 package com.powerfin.bridge.network
 
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -90,5 +92,73 @@ class JellyfinPluginJsonParsingTest {
         assertEquals(1, parsed.tracks.size)
         assertEquals("Camel Track", parsed.tracks.first().title)
         assertEquals(123456L, parsed.tracks.first().sizeBytes)
+    }
+
+    @Test
+    fun parsesMusicLibrariesFromUserViewsExcludingNonMusic() {
+        val raw = """
+            {
+              "Items": [
+                {"Id": "db4c1708cbb5dd1676284a40f2950aba", "Name": "Films", "CollectionType": "movies"},
+                {"Id": "7e64e319657a9516ec78490da03edccb", "Name": "Music", "CollectionType": "music"},
+                {"Id": "767bffe4f11c93ef34b805451a696a4e", "Name": "TV Shows", "CollectionType": "tvshows"},
+                {"Id": "11112222333344445555666677778888", "Name": "FLAC Archive", "CollectionType": "music"}
+              ]
+            }
+        """.trimIndent()
+
+        val libs = JellyfinApiClient.parseMusicLibrariesPayload(JSONObject(raw))
+        assertEquals(2, libs.size)
+        assertEquals("7e64e319657a9516ec78490da03edccb", libs[0].id)
+        assertEquals("Music", libs[0].name)
+        assertEquals("FLAC Archive", libs[1].name)
+    }
+
+    @Test
+    fun parsesVirtualFoldersRefreshProgressAndBuildsScanUrl() {
+        val raw = """
+            [
+              {
+                "ItemId": "db4c1708cbb5dd1676284a40f2950aba",
+                "Name": "Films",
+                "CollectionType": "movies",
+                "RefreshStatus": "Idle",
+                "RefreshProgress": null
+              },
+              {
+                "ItemId": "7e64e319-657a-9516-ec78-490da03edccb",
+                "Name": "Music",
+                "CollectionType": "music",
+                "RefreshStatus": "Active",
+                "RefreshProgress": 66.4
+              }
+            ]
+        """.trimIndent()
+
+        val progress = JellyfinApiClient.parseVirtualFoldersRefreshProgress(
+            JSONArray(raw),
+            targetLibraryIds = setOf("7e64e319657a9516ec78490da03edccb")
+        )
+        assertEquals(1, progress.size)
+        assertTrue(progress[0].isActive)
+        assertEquals("Music", progress[0].libraryName)
+        assertEquals(66.4f, progress[0].progressPercent!!, 0.01f)
+
+        val idleProgress = JellyfinApiClient.parseVirtualFoldersRefreshProgress(
+            JSONArray("""[{"ItemId":"7e64e319657a9516ec78490da03edccb","Name":"Music","CollectionType":"music","RefreshStatus":"Idle","RefreshProgress":null}]"""),
+            targetLibraryIds = setOf("7e64e319657a9516ec78490da03edccb")
+        )
+        assertEquals(1, idleProgress.size)
+        assertFalse(idleProgress[0].isActive)
+        assertNull(idleProgress[0].progressPercent)
+
+        val refreshUrl = JellyfinApiClient.buildItemRefreshUrl(
+            "http://localhost:8096/",
+            "7e64e319657a9516ec78490da03edccb"
+        )
+        assertEquals(
+            "http://localhost:8096/Items/7e64e319657a9516ec78490da03edccb/Refresh?Recursive=true&ImageRefreshMode=Default&MetadataRefreshMode=Default&ReplaceAllImages=false&ReplaceAllMetadata=false",
+            refreshUrl
+        )
     }
 }

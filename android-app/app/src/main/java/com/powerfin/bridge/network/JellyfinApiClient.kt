@@ -4,6 +4,8 @@ import android.os.Build
 import android.util.Base64
 import com.powerfin.bridge.data.AppConfig
 import com.powerfin.bridge.data.HttpScheme
+import com.powerfin.bridge.data.JellyfinLibrary
+import com.powerfin.bridge.data.JellyfinScanProgress
 import com.powerfin.bridge.data.PluginDiagnostic
 import com.powerfin.bridge.data.PluginHealthState
 import com.powerfin.bridge.data.ServerMode
@@ -459,6 +461,112 @@ class JellyfinApiClient {
     }
 
     /**
+     * Fetches the authenticated user's Jellyfin music libraries (`CollectionType == "music"`).
+     */
+    @Throws(IOException::class)
+    fun fetchMusicLibraries(config: AppConfig): List<JellyfinLibrary> {
+        val baseUrl = normalizeUrl(config.serverUrl)
+        if (baseUrl.isBlank() || config.userId.isBlank() || config.accessToken.isBlank()) {
+            return emptyList()
+        }
+
+        val req = Request.Builder()
+            .url("$baseUrl/Users/${config.userId}/Views")
+            .applyProxyAndAuthHeaders(config)
+            .get()
+            .build()
+
+        httpClientFor(config).newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw IOException("Failed to load Jellyfin libraries (HTTP ${resp.code})")
+            }
+            return parseMusicLibrariesPayload(JSONObject(resp.body?.string().orEmpty()))
+        }
+    }
+
+    /**
+     * Tells Jellyfin to scan the server's music library (or libraries) for new and updated files,
+     * falling back to a full library refresh if no music-typed view is returned.
+     */
+    @Throws(IOException::class)
+    fun triggerLibraryRescan(config: AppConfig): List<JellyfinLibrary> {
+        val baseUrl = normalizeUrl(config.serverUrl)
+        if (baseUrl.isBlank() || config.accessToken.isBlank()) {
+            throw IOException("Server is not configured.")
+        }
+
+        val targets = runCatching { fetchMusicLibraries(config) }.getOrDefault(emptyList())
+        val client = httpClientFor(config)
+        val emptyBody = "".toRequestBody(null)
+
+        if (targets.isEmpty()) {
+            val req = Request.Builder()
+                .url("$baseUrl/Library/Refresh")
+                .applyProxyAndAuthHeaders(config)
+                .post(emptyBody)
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    throw buildRescanError(resp.code, "Jellyfin library", config.username, resp.body?.string().orEmpty())
+                }
+            }
+            return emptyList()
+        }
+
+        for (library in targets) {
+            val req = Request.Builder()
+                .url(buildItemRefreshUrl(baseUrl, library.id))
+                .applyProxyAndAuthHeaders(config)
+                .post(emptyBody)
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    throw buildRescanError(resp.code, library.name, config.username, resp.body?.string().orEmpty())
+                }
+            }
+        }
+        return targets
+    }
+
+    /**
+     * Polls Jellyfin's `/Library/VirtualFolders` for live per-library scan progress.
+     * Returns `null` if unavailable (e.g., HTTP 403 for non-admin accounts) so callers degrade gracefully.
+     */
+    fun fetchLibraryRefreshProgress(
+        config: AppConfig,
+        targetLibraryIds: Set<String>
+    ): List<JellyfinScanProgress>? {
+        val baseUrl = normalizeUrl(config.serverUrl)
+        if (baseUrl.isBlank() || config.accessToken.isBlank()) return null
+
+        val req = Request.Builder()
+            .url("$baseUrl/Library/VirtualFolders")
+            .applyProxyAndAuthHeaders(config)
+            .get()
+            .build()
+
+        return runCatching {
+            httpClientFor(config).newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                parseVirtualFoldersRefreshProgress(
+                    JSONArray(resp.body?.string().orEmpty()),
+                    targetLibraryIds
+                )
+            }
+        }.getOrNull()
+    }
+
+    private fun buildRescanError(code: Int, libraryLabel: String, username: String, rawBody: String): IOException {
+        val snippet = rawBody.replace('\n', ' ').trim().take(160)
+        val detail = when (code) {
+            401, 403 -> "account '${username.ifBlank { "current user" }}' needs administrator or library-management permission on Jellyfin."
+            407 -> "forward proxy rejected credentials (HTTP 407)."
+            else -> snippet.ifBlank { "check Jellyfin server logs." }
+        }
+        return IOException("Jellyfin rescan of '$libraryLabel' failed (HTTP $code): $detail")
+    }
+
+    /**
      * Performs either Powerfin Plugin delta sync or paginated Standard Jellyfin 10.11/12.x sync.
      */
     @Throws(IOException::class)
@@ -831,6 +939,78 @@ class JellyfinApiClient {
             }
 
             return ParsedPluginSync(isFull, newCursor, tracks, deleted)
+        }
+
+        fun normalizeJellyfinId(id: String): String =
+            id.trim().replace("-", "").lowercase()
+
+        internal fun buildItemRefreshUrl(baseUrl: String, libraryId: String): String {
+            val normalizedBase = normalizeUrl(baseUrl)
+            val encodedId = URLEncoder.encode(libraryId.trim(), "UTF-8")
+            return "$normalizedBase/Items/$encodedId/Refresh" +
+                "?Recursive=true" +
+                "&ImageRefreshMode=Default" +
+                "&MetadataRefreshMode=Default" +
+                "&ReplaceAllImages=false" +
+                "&ReplaceAllMetadata=false"
+        }
+
+        internal fun parseMusicLibrariesPayload(json: JSONObject): List<JellyfinLibrary> {
+            val items = json.optJSONArrayAny("Items", "items") ?: return emptyList()
+            val out = ArrayList<JellyfinLibrary>()
+            for (i in 0 until items.length()) {
+                val obj = items.optJSONObject(i) ?: continue
+                val id = obj.optStringAny("Id", "id")
+                val name = obj.optStringAny("Name", "name")
+                val collectionType = obj.optStringAny("CollectionType", "collectionType")
+                if (id.isBlank() || name.isBlank()) continue
+                if (collectionType.equals("music", ignoreCase = true)) {
+                    out.add(JellyfinLibrary(id = id, name = name, collectionType = collectionType))
+                }
+            }
+            return out
+        }
+
+        internal fun parseVirtualFoldersRefreshProgress(
+            arr: JSONArray,
+            targetLibraryIds: Set<String>
+        ): List<JellyfinScanProgress> {
+            val normalizedTargets = targetLibraryIds.map { normalizeJellyfinId(it) }.toSet()
+            val out = ArrayList<JellyfinScanProgress>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val id = obj.optStringAny("ItemId", "itemId")
+                val name = obj.optStringAny("Name", "name")
+                val collectionType = obj.optStringAny("CollectionType", "collectionType")
+                if (id.isBlank()) continue
+
+                val matchesTarget = if (normalizedTargets.isEmpty()) {
+                    collectionType.equals("music", ignoreCase = true)
+                } else {
+                    normalizeJellyfinId(id) in normalizedTargets
+                }
+                if (!matchesTarget) continue
+
+                val status = obj.optStringAny("RefreshStatus", "refreshStatus", defaultValue = "Idle")
+                val pctKey = when {
+                    obj.has("RefreshProgress") && !obj.isNull("RefreshProgress") -> "RefreshProgress"
+                    obj.has("refreshProgress") && !obj.isNull("refreshProgress") -> "refreshProgress"
+                    else -> null
+                }
+                val pct = pctKey?.let { key ->
+                    val raw = obj.optDouble(key, Double.NaN)
+                    if (raw.isNaN()) null else raw.toFloat().coerceIn(0f, 100f)
+                }
+                out.add(
+                    JellyfinScanProgress(
+                        libraryId = id,
+                        libraryName = name.ifBlank { "Music" },
+                        status = status,
+                        progressPercent = pct
+                    )
+                )
+            }
+            return out
         }
 
         fun normalizeUrl(url: String): String {
