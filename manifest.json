@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "1.0.6.0",
+        "changelog": "fix(plugin): filter parentId via AncestorIds for CollectionFolder libraries",
+        "targetAbi": "12.4.0.0",
+        "sourceUrl": "https://github.com/Whatevser/poweramp-jellyfin-plugin/releases/download/build-20261218-101654/Jellyfin.Plugin.Powerfin_1.0.6.0.zip",
+        "checksum": "fc0e79939c0331af67633317cc2e074b",
+        "timestamp": "2026-12-18T10:17:15Z"
+      },
+      {
         "version": "1.0.5.0",
         "changelog": "feat(plugin): support optional parentId library filter and DateLastSaved delta sync",
         "targetAbi": "12.4.0.0",
