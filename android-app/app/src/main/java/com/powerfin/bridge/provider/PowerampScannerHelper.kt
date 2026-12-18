@@ -4,20 +4,18 @@ import android.app.Activity
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.os.Handler
+import android.os.Looper
 import android.provider.DocumentsContract
 import android.util.Log
-import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Triggers Poweramp's official incremental Track Provider scanner so newly cached/evicted tracks,
- * updated [Cached] badges, and the Cached Offline folder appear almost immediately in Poweramp.
+ * updated [Cached] badges, and the Cached Offline folder appear promptly without overlapping scans.
  *
- * Matches official maxmpz/powerampapi PowerampAPI.Scanner & PowerampAPIHelper behavior:
- * - Poweramp build >= 1027: uses complete provider path EXTRA_PATH = "@authority/" (without EXTRA_PROVIDER).
- * - Poweramp build < 1027:  uses legacy EXTRA_PROVIDER = authority (without EXTRA_PATH, since setting both
- *   treats EXTRA_PATH as a relative subpath and breaks matching).
- * - Foreground Activity callers use PowerampAPIActivity (invisible trampoline that wakes Poweramp even when paused).
- * - Background callers (:provider / WorkManager while Poweramp is playing) broadcast to PowerampAPIReceiver.
+ * Uses trailing-edge debouncing for background cache completions so rapid multi-track precaching
+ * (current track + next 2 tracks) coalesces into ONE single fast scan (~200-400ms) instead of
+ * restarting Poweramp's scanner repeatedly.
  */
 object PowerampScannerHelper {
     private const val TAG = "PowerampScanner"
@@ -32,9 +30,12 @@ object PowerampScannerHelper {
     private const val EXTRA_PROVIDER = "provider"
     private const val EXTRA_CAUSE = "cause"
     private const val BUILD_FULL_PATH_TARGETING = 1027
-    private const val MIN_AUTO_INTERVAL_MS = 1_500L
+    private const val TRAILING_DEBOUNCE_MS = 1_800L
 
-    private val lastAutoScanMs = AtomicLong(0L)
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    @Volatile
+    private var pendingRunnable: Runnable? = null
 
     @Volatile
     private var cachedPowerampBuild: Int = 0
@@ -49,7 +50,6 @@ object PowerampScannerHelper {
             cachedPowerampBuild = build
             build
         } catch (_: Throwable) {
-            // If Poweramp isn't visible/installed, assume legacy-compatible provider extra
             999
         }
     }
@@ -82,7 +82,7 @@ object PowerampScannerHelper {
         val appCtx = context.applicationContext
         val authority = "${appCtx.packageName}.documents"
 
-        // Always notify Android SAF observers immediately
+        // Always notify Android SAF observers immediately (updates Powerfin UI live too)
         runCatching {
             appCtx.contentResolver.notifyChange(DocumentsContract.buildRootsUri(authority), null)
             appCtx.contentResolver.notifyChange(
@@ -91,16 +91,36 @@ object PowerampScannerHelper {
             )
         }
 
-        val now = System.currentTimeMillis()
-        if (!forceRescan) {
-            val prev = lastAutoScanMs.get()
-            if (now - prev < MIN_AUTO_INTERVAL_MS || !lastAutoScanMs.compareAndSet(prev, now)) {
-                return
+        if (forceRescan) {
+            synchronized(this) {
+                pendingRunnable?.let { mainHandler.removeCallbacks(it) }
+                pendingRunnable = null
             }
+            dispatchScanNow(context, appCtx, authority, cause, preferActivity)
         } else {
-            lastAutoScanMs.set(now)
+            // Trailing-edge debounce: wait 1.8s after the last track finishes caching so back-to-back
+            // precaches coalesce into ONE single clean fast scan instead of restarting Poweramp's scanner.
+            synchronized(this) {
+                pendingRunnable?.let { mainHandler.removeCallbacks(it) }
+                val task = Runnable {
+                    synchronized(this@PowerampScannerHelper) {
+                        pendingRunnable = null
+                    }
+                    dispatchScanNow(appCtx, appCtx, authority, cause, preferActivity = false)
+                }
+                pendingRunnable = task
+                mainHandler.postDelayed(task, TRAILING_DEBOUNCE_MS)
+            }
         }
+    }
 
+    private fun dispatchScanNow(
+        callerContext: Context,
+        appCtx: Context,
+        authority: String,
+        cause: String,
+        preferActivity: Boolean
+    ) {
         val paBuild = getPowerampBuild(appCtx)
         val intent = buildTargetedScanIntent(
             packageName = appCtx.packageName,
@@ -109,18 +129,17 @@ object PowerampScannerHelper {
             cause = cause
         )
 
-        if (preferActivity && context is Activity) {
+        if (preferActivity && callerContext is Activity) {
             val sentViaActivity = runCatching {
                 val actIntent = Intent(intent).apply {
                     component = ComponentName(POWERAMP_PACKAGE, POWERAMP_API_ACTIVITY)
                 }
-                context.startActivity(actIntent)
+                callerContext.startActivity(actIntent)
                 true
             }.getOrDefault(false)
             if (sentViaActivity) return
         }
 
-        // Background or fallback: send directly to PowerampAPIReceiver (processed immediately while Poweramp is playing/visible)
         runCatching {
             intent.component = ComponentName(POWERAMP_PACKAGE, POWERAMP_API_RECEIVER)
             appCtx.sendBroadcast(intent)

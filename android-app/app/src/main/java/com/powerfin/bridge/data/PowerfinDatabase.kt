@@ -288,37 +288,45 @@ class PowerfinDatabase private constructor(context: Context) :
         }
     }
 
-    fun getDistinctArtists(): List<String> {
-        val list = ArrayList<String>()
+    fun getDistinctArtistsWithLastModified(): List<Pair<String, Long>> {
+        val list = ArrayList<Pair<String, Long>>()
         readableDatabase.rawQuery(
-            "SELECT DISTINCT album_artist FROM tracks ORDER BY album_artist COLLATE NOCASE ASC",
+            "SELECT album_artist, COALESCE(MAX(modified_ms), 0) FROM tracks GROUP BY album_artist ORDER BY album_artist COLLATE NOCASE ASC",
             null
         ).use { c ->
-            while (c.moveToNext()) list.add(c.getString(0))
+            while (c.moveToNext()) list.add(c.getString(0) to c.getLong(1))
         }
         return list
     }
 
-    fun getAlbumsForArtist(albumArtist: String): List<Pair<String, String>> {
-        val list = ArrayList<Pair<String, String>>()
+    fun getAlbumsForArtistWithLastModified(albumArtist: String): List<Triple<String, String, Long>> {
+        val list = ArrayList<Triple<String, String, Long>>()
         readableDatabase.rawQuery(
-            "SELECT album_id, album FROM tracks WHERE album_artist = ? GROUP BY album_id ORDER BY year ASC, album COLLATE NOCASE ASC",
+            "SELECT album_id, album, COALESCE(MAX(modified_ms), 0) FROM tracks WHERE album_artist = ? GROUP BY album_id ORDER BY year ASC, album COLLATE NOCASE ASC",
             arrayOf(albumArtist)
         ).use { c ->
-            while (c.moveToNext()) list.add(c.getString(0) to c.getString(1))
+            while (c.moveToNext()) list.add(Triple(c.getString(0), c.getString(1), c.getLong(2)))
         }
         return list
     }
 
-    fun getAllAlbums(): List<Triple<String, String, String>> {
-        val list = ArrayList<Triple<String, String, String>>()
+    fun getAllAlbumsWithLastModified(): List<AlbumSummary> {
+        val list = ArrayList<AlbumSummary>()
         readableDatabase.rawQuery(
-            "SELECT album_id, album, album_artist FROM tracks GROUP BY album_id ORDER BY album COLLATE NOCASE ASC",
+            "SELECT album_id, album, album_artist, COALESCE(MAX(modified_ms), 0) FROM tracks GROUP BY album_id ORDER BY album COLLATE NOCASE ASC",
             null
         ).use { c ->
-            while (c.moveToNext()) list.add(Triple(c.getString(0), c.getString(1), c.getString(2)))
+            while (c.moveToNext()) {
+                list.add(AlbumSummary(c.getString(0), c.getString(1), c.getString(2), c.getLong(3)))
+            }
         }
         return list
+    }
+
+    fun hasAnyCachedTracks(): Boolean {
+        readableDatabase.rawQuery("SELECT 1 FROM tracks WHERE is_cached = 1 LIMIT 1", null).use { c ->
+            return c.moveToFirst()
+        }
     }
 
     fun getTracksInAlbum(albumId: String): List<TrackEntity> {

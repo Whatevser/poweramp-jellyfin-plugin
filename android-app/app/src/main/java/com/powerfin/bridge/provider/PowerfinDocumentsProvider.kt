@@ -175,34 +175,31 @@ class PowerfinDocumentsProvider : DocumentsProvider() {
                     addDirectoryRow(cursor, cols, DOC_ALBUMS, "Albums", hasSubdirs = true, hasThumb = false, lastModifiedMs = cacheTs)
                     addDirectoryRow(cursor, cols, DOC_CACHED, "Cached Offline", hasSubdirs = false, hasThumb = false, lastModifiedMs = cacheTs)
                     addDirectoryRow(cursor, cols, DOC_FAVORITES, "Favorites", hasSubdirs = false, hasThumb = false, lastModifiedMs = cacheTs)
-                    if (db.getCachedTracks(CachedTracksSort.MOST_RECENT).isNotEmpty()) {
+                    if (db.hasAnyCachedTracks()) {
                         addPlaylistRow(cursor, cols, DOC_CACHED_PLAYLIST, CACHED_PLAYLIST_DISPLAY_NAME, cacheTs)
                     }
                 }
                 parentDocumentId == DOC_ARTISTS -> {
-                    for (artist in db.getDistinctArtists()) {
+                    for ((artist, lastMod) in db.getDistinctArtistsWithLastModified()) {
                         val docId = PREFIX_ARTIST + Uri.encode(artist)
-                        val artistTs = maxOf(db.getArtistLastModifiedMs(artist), catalogTs)
-                        addDirectoryRow(cursor, cols, docId, artist, hasSubdirs = true, hasThumb = false, lastModifiedMs = artistTs)
+                        addDirectoryRow(cursor, cols, docId, artist, hasSubdirs = true, hasThumb = false, lastModifiedMs = maxOf(lastMod, catalogTs))
                     }
                 }
                 parentDocumentId.startsWith(PREFIX_ARTIST) -> {
                     val artist = Uri.decode(parentDocumentId.removePrefix(PREFIX_ARTIST))
-                    for ((albumId, albumName) in db.getAlbumsForArtist(artist)) {
-                        val albumTs = maxOf(db.getAlbumLastModifiedMs(albumId), catalogTs)
+                    for ((albumId, albumName, lastMod) in db.getAlbumsForArtistWithLastModified(artist)) {
                         addDirectoryRow(
                             cursor, cols, PREFIX_ALBUM + albumId, albumName,
-                            hasSubdirs = false, hasThumb = true, lastModifiedMs = albumTs
+                            hasSubdirs = false, hasThumb = true, lastModifiedMs = maxOf(lastMod, catalogTs)
                         )
                     }
                 }
                 parentDocumentId == DOC_ALBUMS -> {
-                    for ((albumId, albumName, albumArtist) in db.getAllAlbums()) {
-                        val display = if (albumArtist.isNotBlank()) "$albumName — $albumArtist" else albumName
-                        val albumTs = maxOf(db.getAlbumLastModifiedMs(albumId), catalogTs)
+                    for (album in db.getAllAlbumsWithLastModified()) {
+                        val display = if (album.albumArtist.isNotBlank()) "${album.album} — ${album.albumArtist}" else album.album
                         addDirectoryRow(
-                            cursor, cols, PREFIX_ALBUM + albumId, display,
-                            hasSubdirs = false, hasThumb = true, lastModifiedMs = albumTs
+                            cursor, cols, PREFIX_ALBUM + album.albumId, display,
+                            hasSubdirs = false, hasThumb = true, lastModifiedMs = maxOf(album.lastModifiedMs, catalogTs)
                         )
                     }
                 }
@@ -498,7 +495,7 @@ class PowerfinDocumentsProvider : DocumentsProvider() {
         includeLyrics: Boolean,
         trackAltOverride: Int?
     ) {
-        val isCached = cacheManager.getCachedAudioFile(track) != null
+        val isCached = cacheManager.isTrackCachedFast(track)
         val useDynamicUrl = !isCached &&
             !config.requiresPowerfinNetworkProxy &&
             config.playbackStrategy == PlaybackStrategy.DIRECT_STREAM_PLUS_CACHE

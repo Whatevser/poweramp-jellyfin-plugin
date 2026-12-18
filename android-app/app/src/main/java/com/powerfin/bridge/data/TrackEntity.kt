@@ -216,6 +216,13 @@ data class CoverCacheStats(
     val coverBytes: Long
 )
 
+data class AlbumSummary(
+    val albumId: String,
+    val album: String,
+    val albumArtist: String,
+    val lastModifiedMs: Long
+)
+
 enum class CachedTracksSort(val label: String) {
     MOST_RECENT("Most Recent"),
     LARGEST("Largest"),

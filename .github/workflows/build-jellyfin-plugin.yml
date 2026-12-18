@@ -107,37 +107,34 @@ jobs:
           mkdir -p release-assets
           cp jellyfin-plugin/Jellyfin.Plugin.Powerfin_*.zip release-assets/
 
-          APK_NOTE="No previous Android APK found to bundle."
+          APK_NOTE="No previous Android APKs found to bundle."
           PREV_APK_TAG=$(gh api "repos/${REPO}/releases?per_page=20" \
             --jq '[.[] | select(.assets[]? | .name | endswith(".apk"))][0].tag_name // ""')
 
           if [ -n "$PREV_APK_TAG" ]; then
-            echo "Carrying over latest APK from release ${PREV_APK_TAG}"
+            echo "Carrying over latest split APKs from release ${PREV_APK_TAG}"
             gh release download "$PREV_APK_TAG" --pattern '*.apk' --dir release-assets --clobber
-            APK_NOTE="Carried over latest signed Android APK from release \`${PREV_APK_TAG}\`."
+            APK_NOTE="Carried over latest signed Android APKs (\`arm64-v8a\` & \`armeabi-v7a\`) from release \`${PREV_APK_TAG}\`."
           else
             LAST_APK_RUN=$(gh run list --workflow build-android.yml --status success --limit 1 --json databaseId --jq '.[0].databaseId // ""')
             if [ -n "$LAST_APK_RUN" ]; then
-              echo "Carrying over latest APK from build-android.yml run ${LAST_APK_RUN}"
+              echo "Carrying over latest APKs from build-android.yml run ${LAST_APK_RUN}"
               mkdir -p tmp-apk
-              gh run download "$LAST_APK_RUN" --name powerfin-android-release-apk --dir tmp-apk
-              FIRST_APK=$(find tmp-apk -name '*.apk' | head -n 1)
-              if [ -n "$FIRST_APK" ]; then
-                cp "$FIRST_APK" release-assets/powerfin-android-release.apk
-                APK_NOTE="Carried over latest signed Android APK from CI run \`${LAST_APK_RUN}\`."
-              fi
+              gh run download "$LAST_APK_RUN" --name powerfin-android-release-apks --dir tmp-apk
+              for f in tmp-apk/*.apk; do
+                [ -f "$f" ] || continue
+                base=$(basename "$f")
+                case "$base" in
+                  *arm64-v8a*) cp "$f" release-assets/powerfin-android-arm64-v8a.apk ;;
+                  *armeabi-v7a*) cp "$f" release-assets/powerfin-android-armeabi-v7a.apk ;;
+                  *) cp "$f" "release-assets/$base" ;;
+                esac
+              done
+              APK_NOTE="Carried over latest signed Android APKs from CI run \`${LAST_APK_RUN}\`."
             fi
           fi
 
-          # Normalize carried-over APK filename if needed
-          if [ ! -f release-assets/powerfin-android-release.apk ]; then
-            ANY_APK=$(find release-assets -maxdepth 1 -name '*.apk' | head -n 1)
-            if [ -n "$ANY_APK" ]; then
-              mv "$ANY_APK" release-assets/powerfin-android-release.apk
-            fi
-          fi
-
-          ls -la release-assets
+          ls -lh release-assets
           echo "apk_note=${APK_NOTE}" >> "$GITHUB_OUTPUT"
 
       - name: Publish Combined GitHub Release

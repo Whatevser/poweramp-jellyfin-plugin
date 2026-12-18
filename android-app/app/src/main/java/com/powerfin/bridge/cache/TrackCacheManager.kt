@@ -46,13 +46,25 @@ class TrackCacheManager(private val context: Context) {
     private val downloadLocks = ConcurrentHashMap<String, Any>()
     private val coverLocks = ConcurrentHashMap<String, Any>()
 
-    val audioCacheDir: File
-        get() = (appContext.getExternalFilesDir("audio_cache") ?: File(appContext.filesDir, "audio_cache"))
+    val audioCacheDir: File by lazy {
+        (appContext.getExternalFilesDir("audio_cache") ?: File(appContext.filesDir, "audio_cache"))
             .apply { mkdirs() }
+    }
 
-    val coverCacheDir: File
-        get() = (appContext.getExternalFilesDir("cover_cache") ?: File(appContext.filesDir, "cover_cache"))
+    val coverCacheDir: File by lazy {
+        (appContext.getExternalFilesDir("cover_cache") ?: File(appContext.filesDir, "cover_cache"))
             .apply { mkdirs() }
+    }
+
+    /**
+     * Zero-DB, zero-Keystore fast check used inside PowerfinDocumentsProvider cursor scans.
+     * Avoids scanning disk or decrypting settings for uncached tracks.
+     */
+    fun isTrackCachedFast(track: TrackEntity): Boolean {
+        if (!track.isCached || track.cachedPath.isNullOrBlank()) return false
+        val file = File(track.cachedPath)
+        return file.exists() && file.length() > 0L
+    }
 
     fun isNetworkAvailable(): Boolean {
         val cm = appContext.getSystemService(ConnectivityManager::class.java) ?: return true
@@ -363,7 +375,7 @@ class TrackCacheManager(private val context: Context) {
                 db.markTrackCached(track.id, committedFile.absolutePath, committedFile.length())
                 enforceCacheCapIfEnabled(db.loadConfig())
                 runCatching { getCoverFileForTrack(config, track, allowNetwork = true) }
-                PowerampScannerHelper.notifyCacheChanged(appContext, forceRescan = true, cause = "track_cached")
+                PowerampScannerHelper.notifyCacheChanged(appContext, forceRescan = false, cause = "track_cached")
             }
         )
 
@@ -417,7 +429,7 @@ class TrackCacheManager(private val context: Context) {
 
                 // Always cache album/track cover alongside the audio file
                 runCatching { getCoverFileForTrack(config, track, allowNetwork = true) }
-                PowerampScannerHelper.notifyCacheChanged(appContext, forceRescan = true, cause = "track_downloaded")
+                PowerampScannerHelper.notifyCacheChanged(appContext, forceRescan = false, cause = "track_downloaded")
                 true
             } catch (_: Exception) {
                 tmpFile.delete()
