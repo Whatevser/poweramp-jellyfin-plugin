@@ -178,6 +178,7 @@ class TrackDownloadWorker(
     }
 
     companion object {
+        private const val PRECACHE_WORK_NAME = "powerfin_precache_next"
         private const val KEY_TRACK_IDS = "track_ids"
 
         fun enqueueTracks(context: Context, trackIds: List<String>) {
@@ -192,7 +193,11 @@ class TrackDownloadWorker(
                 .setConstraints(constraints)
                 .setInputData(data)
                 .build()
-            WorkManager.getInstance(context).enqueue(req)
+            WorkManager.getInstance(context).enqueueUniqueWork(
+                PRECACHE_WORK_NAME,
+                ExistingWorkPolicy.REPLACE,
+                req
+            )
         }
     }
 }

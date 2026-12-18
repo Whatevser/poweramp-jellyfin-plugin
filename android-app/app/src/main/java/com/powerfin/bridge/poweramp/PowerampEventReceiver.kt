@@ -42,15 +42,15 @@ class PowerampEventReceiver : BroadcastReceiver() {
                 db.putSetting(KEY_LAST_PLAYING_ID, currentTrack.id)
                 db.putSetting(KEY_LAST_PLAYING_TS, now.toString())
 
-                // Pre-cache current track (if direct-streamed) + next N tracks in the album
+                // Pre-cache the NEXT N tracks in the album (current track is already streamed & cached live)
                 val lookahead = config.precacheNextCount.coerceIn(0, 5)
                 if (lookahead > 0) {
                     val albumTracks = db.getTracksInAlbum(currentTrack.albumId)
                     val currentIdx = albumTracks.indexOfFirst { it.id == currentTrack.id }
                     if (currentIdx >= 0) {
                         val toCache = albumTracks
-                            .drop(currentIdx)
-                            .take(lookahead + 1)
+                            .drop(currentIdx + 1)
+                            .take(lookahead)
                             .filter { !it.isCached }
                             .map { it.id }
                         if (toCache.isNotEmpty()) {

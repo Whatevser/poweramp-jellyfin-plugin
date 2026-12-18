@@ -216,5 +216,10 @@ class JellyfinPluginJsonParsingTest {
             "http://localhost:8096/Powerfin/audio/track123?codec=original",
             api.buildAudioUrl(pluginCfg.copy(preferredCodec = "original"), track)
         )
+
+        // Audio requests must disable gzip so reverse proxies never buffer or strip Content-Length
+        val req = api.buildAudioRequest(pluginCfg, track, rangeHeader = "bytes=0-")
+        assertEquals("identity", req.header("Accept-Encoding"))
+        assertEquals("bytes=0-", req.header("Range"))
     }
 }

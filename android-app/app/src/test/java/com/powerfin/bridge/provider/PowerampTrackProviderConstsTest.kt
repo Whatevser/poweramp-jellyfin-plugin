@@ -1,10 +1,12 @@
 package com.powerfin.bridge.provider
 
+import com.powerfin.bridge.cache.TrackCacheManager
 import com.powerfin.bridge.data.TrackEntity
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 /**
  * Verifies that Poweramp Track Provider constants strictly match the official
@@ -79,5 +81,24 @@ class PowerampTrackProviderConstsTest {
         assertTrue(m3u8.lines().contains("track%3Aabc123"))
         // Track title inside playlist must remain completely unmutated (no [Cached] badge)
         assertFalse(m3u8.contains("[Cached]"))
+    }
+
+    @Test
+    fun localProxyDetectsFullStreamsAndResolvesCachedFileMimeTypes() {
+        // Live chunked HTTP 200 and full HTTP 200 should cache locally
+        assertTrue(LocalCachedAudioServer.isFullStreamFromByteZero(200, null, -1L))
+        assertTrue(LocalCachedAudioServer.isFullStreamFromByteZero(200, null, 4_700_000L))
+        // Open-ended Range: bytes=0- resulting in full 206 should cache locally
+        assertTrue(LocalCachedAudioServer.isFullStreamFromByteZero(206, "bytes 0-999/1000", 1000L))
+        // Mid-song seek or partial slice must NOT pollute local cache
+        assertFalse(LocalCachedAudioServer.isFullStreamFromByteZero(206, "bytes 500-999/1000", 500L))
+        assertFalse(LocalCachedAudioServer.isFullStreamFromByteZero(206, "bytes 0-499/1000", 500L))
+        assertFalse(LocalCachedAudioServer.isFullStreamFromByteZero(206, null, 500L))
+
+        // Cached transcoded files must report their actual container MIME type, not original track MIME
+        assertEquals("audio/ogg", TrackCacheManager.resolveMimeTypeForFile(File("abc.opus"), "audio/mpeg"))
+        assertEquals("audio/mp4", TrackCacheManager.resolveMimeTypeForFile(File("abc.m4a"), "audio/flac"))
+        assertEquals("audio/mpeg", TrackCacheManager.resolveMimeTypeForFile(File("abc.mp3"), "audio/flac"))
+        assertEquals("audio/flac", TrackCacheManager.resolveMimeTypeForFile(File("abc.flac"), "audio/mpeg"))
     }
 }

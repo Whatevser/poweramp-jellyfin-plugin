@@ -21,12 +21,12 @@ enum class ServerMode(val wireValue: String, val label: String) {
 }
 
 enum class PlaybackStrategy(val wireValue: String, val label: String) {
-    PROGRESSIVE_BURST_CACHE("burst", "Progressive Burst-Cache (1x data)"),
-    DIRECT_STREAM_PLUS_CACHE("direct", "Direct Stream + Background Cache (anti-kill)");
+    DIRECT_STREAM_PLUS_CACHE("direct", "Live Stream + Cache (proxy-safe, recommended)"),
+    PROGRESSIVE_BURST_CACHE("burst", "Progressive ProxyFD (legacy FUSE)");
 
     companion object {
         fun fromWire(value: String?): PlaybackStrategy =
-            entries.firstOrNull { it.wireValue == value } ?: PROGRESSIVE_BURST_CACHE
+            entries.firstOrNull { it.wireValue == value } ?: DIRECT_STREAM_PLUS_CACHE
     }
 }
 
@@ -286,7 +286,7 @@ data class AppConfig(
     val cachePolicy: CachePolicy = CachePolicy.FOREVER,
     val maxCacheMb: Int = 4096,
     val maxCachedTracks: Int = 100,
-    val playbackStrategy: PlaybackStrategy = PlaybackStrategy.PROGRESSIVE_BURST_CACHE,
+    val playbackStrategy: PlaybackStrategy = PlaybackStrategy.DIRECT_STREAM_PLUS_CACHE,
     val preferredCodec: String = "original",
     val preferredBitrateKbps: Int = 192,
     val precacheNextCount: Int = 2,
@@ -321,14 +321,6 @@ data class AppConfig(
 
     val isConfigured: Boolean
         get() = serverUrl.isNotBlank() && userId.isNotBlank() && accessToken.isNotBlank()
-
-    /**
-     * True whenever traffic must pass through Powerfin's OkHttp stack (forward proxy or
-     * reverse-proxy auth headers that Poweramp's direct stream client cannot supply).
-     */
-    val requiresPowerfinNetworkProxy: Boolean
-        get() = (forwardProxyEnabled && forwardProxyHost.isNotBlank()) ||
-            (reverseProxyEnabled && (reverseProxyBasicUsername.isNotBlank() || reverseProxyHeaderName.isNotBlank()))
 
     companion object {
         const val MAX_CACHE_MB_LIMIT = 32_000

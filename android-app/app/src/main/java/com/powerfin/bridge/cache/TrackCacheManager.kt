@@ -20,7 +20,9 @@ import com.powerfin.bridge.data.ServerMode
 import com.powerfin.bridge.data.TrackEntity
 import com.powerfin.bridge.network.JellyfinApiClient
 import com.powerfin.bridge.provider.PowerampScannerHelper
+import okhttp3.Call
 import java.io.File
+import okhttp3.Call
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.RandomAccessFile
@@ -354,18 +356,23 @@ class TrackCacheManager(private val context: Context) {
 
         val ext = resolveCacheExtension(config, track)
         val finalFile = File(audioCacheDir, "${track.id}.$ext")
-        val partFile = File(audioCacheDir, "${track.id}.$ext.part")
+        val partFile = File(audioCacheDir, "${track.id}.$ext.${System.nanoTime()}.part")
+        val isTranscoding = config.serverMode == ServerMode.POWERFIN_PLUGIN &&
+            !config.preferredCodec.equals("original", ignoreCase = true)
 
         val callback = ProgressiveCacheProxyCallback(
             api = api,
             config = config,
             track = track,
+            isTranscoding = isTranscoding,
             partFile = partFile,
             finalFile = finalFile,
             onCommitted = { committedFile ->
                 db.markTrackCached(track.id, committedFile.absolutePath, committedFile.length())
                 enforceCacheCapIfEnabled(db.loadConfig())
-                runCatching { getCoverFileForTrack(config, track, allowNetwork = true) }
+                burstExecutor.execute {
+                    runCatching { getCoverFileForTrack(config, track, allowNetwork = true) }
+                }
                 PowerampScannerHelper.notifyCacheChanged(appContext, forceRescan = false, cause = "track_cached")
             }
         )
@@ -390,14 +397,14 @@ class TrackCacheManager(private val context: Context) {
         synchronized(lock) {
             if (getCachedAudioFile(track) != null) return true
 
-            val ext = resolveCacheExtension(config, track)
-            val finalFile = File(audioCacheDir, "${track.id}.$ext")
-            val tmpFile = File(audioCacheDir, "${track.id}.$ext.dl")
+            val tmpFile = File(audioCacheDir, "${track.id}.${System.nanoTime()}.dl")
+            var upstreamMime: String? = null
 
             return try {
                 val request = api.buildAudioRequest(config, track)
                 api.httpClientFor(config).newCall(request).execute().use { resp ->
                     if (!resp.isSuccessful) return false
+                    upstreamMime = resp.header("Content-Type")?.substringBefore(';')?.trim()
                     val body = resp.body ?: return false
                     FileOutputStream(tmpFile).use { out ->
                         body.byteStream().copyTo(out, bufferSize = 64 * 1024)
@@ -409,6 +416,8 @@ class TrackCacheManager(private val context: Context) {
                     return false
                 }
 
+                val ext = resolveCacheExtension(config, track, upstreamMime)
+                val finalFile = File(audioCacheDir, "${track.id}.$ext")
                 if (finalFile.exists()) finalFile.delete()
                 if (!tmpFile.renameTo(finalFile)) {
                     tmpFile.copyTo(finalFile, overwrite = true)
@@ -459,7 +468,67 @@ class TrackCacheManager(private val context: Context) {
         PowerampScannerHelper.notifyCacheChanged(appContext, forceRescan = true, cause = "cache_cleared")
     }
 
-    private fun resolveCacheExtension(config: AppConfig, track: TrackEntity): String {
+    fun createStreamingPartFile(config: AppConfig, track: TrackEntity, upstreamMimeType: String? = null): File {
+        val ext = resolveCacheExtension(config, track, upstreamMimeType)
+        return File(audioCacheDir, "${track.id}.$ext.${System.nanoTime()}.part")
+    }
+
+    fun commitStreamedAudioFile(
+        config: AppConfig,
+        track: TrackEntity,
+        partFile: File,
+        upstreamMimeType: String? = null
+    ): Boolean {
+        if (!partFile.exists() || partFile.length() <= 0L) {
+            runCatching { partFile.delete() }
+            return false
+        }
+
+        val lock = downloadLocks.computeIfAbsent(track.id) { Any() }
+        return synchronized(lock) {
+            try {
+                if (getCachedAudioFile(track) != null) {
+                    runCatching { partFile.delete() }
+                    return@synchronized true
+                }
+                val ext = resolveCacheExtension(config, track, upstreamMimeType)
+                val finalFile = File(audioCacheDir, "${track.id}.$ext")
+                if (finalFile.exists()) finalFile.delete()
+                if (!partFile.renameTo(finalFile)) {
+                    partFile.copyTo(finalFile, overwrite = true)
+                    partFile.delete()
+                }
+                db.markTrackCached(track.id, finalFile.absolutePath, finalFile.length())
+                enforceCacheCapIfEnabled(db.loadConfig())
+                burstExecutor.execute {
+                    runCatching { getCoverFileForTrack(config, track, allowNetwork = true) }
+                }
+                PowerampScannerHelper.notifyCacheChanged(appContext, forceRescan = false, cause = "track_stream_cached")
+                true
+            } catch (_: Exception) {
+                runCatching { partFile.delete() }
+                false
+            } finally {
+                downloadLocks.remove(track.id)
+            }
+        }
+    }
+
+    private fun resolveCacheExtension(
+        config: AppConfig,
+        track: TrackEntity,
+        upstreamMimeType: String? = null
+    ): String {
+        val mimeExt = when (upstreamMimeType?.lowercase()) {
+            "audio/ogg", "audio/opus" -> if (config.preferredCodec.equals("opus", ignoreCase = true)) "opus" else "ogg"
+            "audio/mp4", "audio/aac", "audio/x-m4a" -> "m4a"
+            "audio/mpeg" -> "mp3"
+            "audio/flac", "audio/x-flac" -> "flac"
+            "audio/wav", "audio/x-wav" -> "wav"
+            else -> null
+        }
+        if (mimeExt != null) return mimeExt
+
         if (config.serverMode != ServerMode.POWERFIN_PLUGIN) {
             return track.container.lowercase().ifBlank { "mp3" }
         }
@@ -475,6 +544,21 @@ class TrackCacheManager(private val context: Context) {
         private val proxyThread = HandlerThread("PowerfinProxyFD").apply { start() }
         private val proxyHandler = Handler(proxyThread.looper)
         internal val burstExecutor: ExecutorService = Executors.newCachedThreadPool()
+
+        fun resolveMimeTypeForFile(file: File, fallbackMime: String): String {
+            return when (file.extension.lowercase()) {
+                "opus" -> "audio/ogg"
+                "ogg", "oga" -> "audio/ogg"
+                "m4a", "mp4", "aac", "alac" -> "audio/mp4"
+                "mp3" -> "audio/mpeg"
+                "flac" -> "audio/flac"
+                "wav" -> "audio/wav"
+                "wv" -> "audio/x-wavpack"
+                "wma" -> "audio/x-ms-wma"
+                "aiff", "aif" -> "audio/aiff"
+                else -> fallbackMime.ifBlank { "audio/mpeg" }
+            }
+        }
     }
 }
 
@@ -482,6 +566,7 @@ private class ProgressiveCacheProxyCallback(
     private val api: JellyfinApiClient,
     private val config: AppConfig,
     private val track: TrackEntity,
+    private val isTranscoding: Boolean,
     private val partFile: File,
     private val finalFile: File,
     private val onCommitted: (File) -> Unit
@@ -489,10 +574,15 @@ private class ProgressiveCacheProxyCallback(
 
     private val lock = Object()
     private val downloadedBytes = AtomicLong(0L)
-    private val totalBytes = AtomicLong(track.sizeBytes.takeIf { it > 0L } ?: -1L)
+    // Never pre-seed original track.sizeBytes when transcoding — the transcoded Opus/AAC/MP3
+    // file is much smaller, and feeding the original size makes Ogg/MP4 demuxers seek past EOF.
+    private val totalBytes = AtomicLong(if (!isTranscoding && track.sizeBytes > 0L) track.sizeBytes else -1L)
     private val downloadFinished = AtomicBoolean(false)
     private val downloadFailed = AtomicBoolean(false)
     private val released = AtomicBoolean(false)
+
+    @Volatile
+    private var activeCall: Call? = null
 
     @Volatile
     private var readerFile: RandomAccessFile? = null
@@ -508,7 +598,9 @@ private class ProgressiveCacheProxyCallback(
         TrackCacheManager.burstExecutor.execute {
             try {
                 val request = api.buildAudioRequest(config, track)
-                api.httpClientFor(config).newCall(request).execute().use { resp ->
+                val call = api.httpClientFor(config).newCall(request)
+                activeCall = call
+                call.execute().use { resp ->
                     if (!resp.isSuccessful) {
                         markFailure()
                         return@execute
@@ -520,12 +612,13 @@ private class ProgressiveCacheProxyCallback(
                     val contentLength = body.contentLength()
                     if (contentLength > 0L) {
                         totalBytes.set(contentLength)
+                        synchronized(lock) { lock.notifyAll() }
                     }
 
-                    val buffer = ByteArray(64 * 1024)
+                    val buffer = ByteArray(32 * 1024)
                     FileOutputStream(partFile).use { out ->
                         val input = body.byteStream()
-                        while (true) {
+                        while (!released.get()) {
                             val read = input.read(buffer)
                             if (read == -1) break
                             out.write(buffer, 0, read)
@@ -533,6 +626,13 @@ private class ProgressiveCacheProxyCallback(
                             downloadedBytes.addAndGet(read.toLong())
                             synchronized(lock) { lock.notifyAll() }
                         }
+                    }
+
+                    if (released.get()) {
+                        runCatching { partFile.delete() }
+                        downloadFinished.set(true)
+                        synchronized(lock) { lock.notifyAll() }
+                        return@execute
                     }
 
                     val finalLen = partFile.length()
@@ -551,7 +651,10 @@ private class ProgressiveCacheProxyCallback(
                     synchronized(lock) { lock.notifyAll() }
                 }
             } catch (_: Exception) {
+                runCatching { partFile.delete() }
                 markFailure()
+            } finally {
+                activeCall = null
             }
         }
     }
@@ -564,7 +667,7 @@ private class ProgressiveCacheProxyCallback(
 
     @Throws(ErrnoException::class)
     override fun onGetSize(): Long {
-        val deadline = System.currentTimeMillis() + 10_000L
+        val deadline = System.currentTimeMillis() + 45_000L
         synchronized(lock) {
             while (totalBytes.get() <= 0L && !downloadFinished.get() && !released.get()) {
                 val waitMs = deadline - System.currentTimeMillis()
@@ -648,6 +751,7 @@ private class ProgressiveCacheProxyCallback(
 
     override fun onRelease() {
         released.set(true)
+        activeCall?.cancel()
         synchronized(lock) { lock.notifyAll() }
         synchronized(this) {
             runCatching { readerFile?.close() }

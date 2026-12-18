@@ -22,6 +22,10 @@ on:
         description: 'Optional release title override.'
         required: false
         default: ''
+      android_run_id:
+        description: 'Optional build-android.yml run ID to bundle exact split APKs from.'
+        required: false
+        default: ''
 
 permissions:
   contents: write
@@ -124,40 +128,59 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
+          ANDROID_RUN_ID_INPUT: ${{ inputs.android_run_id }}
         run: |
           mkdir -p release-assets
           cp jellyfin-plugin/Jellyfin.Plugin.Powerfin_*.zip release-assets/
 
           APK_NOTE="No previous split Android APKs found to bundle."
-          PREV_APK_TAG=$(gh api "repos/${REPO}/releases?per_page=30" \
-            --jq '[.[] | select((.assets | map(.name)) as $n | ($n | index("powerfin-android-arm64-v8a.apk")) and ($n | index("powerfin-android-armeabi-v7a.apk")))] | sort_by(.published_at) | reverse | .[0].tag_name // ""')
-
-          if [ -n "$PREV_APK_TAG" ]; then
-            echo "Carrying over latest split APKs from release ${PREV_APK_TAG}"
-            gh release download "$PREV_APK_TAG" \
-              --pattern 'powerfin-android-arm64-v8a.apk' \
-              --pattern 'powerfin-android-armeabi-v7a.apk' \
-              --dir release-assets --clobber
-            ARM64_SIZE=$(du -h release-assets/powerfin-android-arm64-v8a.apk | awk '{print $1}')
-            ARMV7_SIZE=$(du -h release-assets/powerfin-android-armeabi-v7a.apk | awk '{print $1}')
-            APK_NOTE="\`powerfin-android-arm64-v8a.apk\` (${ARM64_SIZE}) and \`powerfin-android-armeabi-v7a.apk\` (${ARMV7_SIZE}) from release \`${PREV_APK_TAG}\`."
+          if [ -n "$ANDROID_RUN_ID_INPUT" ]; then
+            echo "Downloading split APKs directly from specified build-android.yml run ${ANDROID_RUN_ID_INPUT}"
+            mkdir -p tmp-apk
+            gh run download "$ANDROID_RUN_ID_INPUT" --name powerfin-android-release-apks --dir tmp-apk
+            while IFS= read -r -d '' f; do
+              base=$(basename "$f")
+              case "$base" in
+                *arm64-v8a*) cp "$f" release-assets/powerfin-android-arm64-v8a.apk ;;
+                *armeabi-v7a*) cp "$f" release-assets/powerfin-android-armeabi-v7a.apk ;;
+              esac
+            done < <(find tmp-apk -type f -name '*.apk' -print0)
+            if [ -f release-assets/powerfin-android-arm64-v8a.apk ] && [ -f release-assets/powerfin-android-armeabi-v7a.apk ]; then
+              ARM64_SIZE=$(du -h release-assets/powerfin-android-arm64-v8a.apk | awk '{print $1}')
+              ARMV7_SIZE=$(du -h release-assets/powerfin-android-armeabi-v7a.apk | awk '{print $1}')
+              APK_NOTE="\`powerfin-android-arm64-v8a.apk\` (${ARM64_SIZE}) and \`powerfin-android-armeabi-v7a.apk\` (${ARMV7_SIZE}) from CI run \`${ANDROID_RUN_ID_INPUT}\`."
+            fi
           else
-            LAST_APK_RUN=$(gh run list --workflow build-android.yml --status success --limit 1 --json databaseId --jq '.[0].databaseId // ""')
-            if [ -n "$LAST_APK_RUN" ]; then
-              echo "Carrying over latest split APKs from build-android.yml run ${LAST_APK_RUN}"
-              mkdir -p tmp-apk
-              gh run download "$LAST_APK_RUN" --name powerfin-android-release-apks --dir tmp-apk
-              while IFS= read -r -d '' f; do
-                base=$(basename "$f")
-                case "$base" in
-                  *arm64-v8a*) cp "$f" release-assets/powerfin-android-arm64-v8a.apk ;;
-                  *armeabi-v7a*) cp "$f" release-assets/powerfin-android-armeabi-v7a.apk ;;
-                esac
-              done < <(find tmp-apk -type f -name '*.apk' -print0)
-              if [ -f release-assets/powerfin-android-arm64-v8a.apk ] && [ -f release-assets/powerfin-android-armeabi-v7a.apk ]; then
-                ARM64_SIZE=$(du -h release-assets/powerfin-android-arm64-v8a.apk | awk '{print $1}')
-                ARMV7_SIZE=$(du -h release-assets/powerfin-android-armeabi-v7a.apk | awk '{print $1}')
-                APK_NOTE="\`powerfin-android-arm64-v8a.apk\` (${ARM64_SIZE}) and \`powerfin-android-armeabi-v7a.apk\` (${ARMV7_SIZE}) from CI run \`${LAST_APK_RUN}\`."
+            PREV_APK_TAG=$(gh api "repos/${REPO}/releases?per_page=30" \
+              --jq '[.[] | select((.assets | map(.name)) as $n | ($n | index("powerfin-android-arm64-v8a.apk")) and ($n | index("powerfin-android-armeabi-v7a.apk")))] | sort_by(.published_at) | reverse | .[0].tag_name // ""')
+
+            if [ -n "$PREV_APK_TAG" ]; then
+              echo "Carrying over latest split APKs from release ${PREV_APK_TAG}"
+              gh release download "$PREV_APK_TAG" \
+                --pattern 'powerfin-android-arm64-v8a.apk' \
+                --pattern 'powerfin-android-armeabi-v7a.apk' \
+                --dir release-assets --clobber
+              ARM64_SIZE=$(du -h release-assets/powerfin-android-arm64-v8a.apk | awk '{print $1}')
+              ARMV7_SIZE=$(du -h release-assets/powerfin-android-armeabi-v7a.apk | awk '{print $1}')
+              APK_NOTE="\`powerfin-android-arm64-v8a.apk\` (${ARM64_SIZE}) and \`powerfin-android-armeabi-v7a.apk\` (${ARMV7_SIZE}) from release \`${PREV_APK_TAG}\`."
+            else
+              LAST_APK_RUN=$(gh run list --workflow build-android.yml --status success --limit 1 --json databaseId --jq '.[0].databaseId // ""')
+              if [ -n "$LAST_APK_RUN" ]; then
+                echo "Carrying over latest split APKs from build-android.yml run ${LAST_APK_RUN}"
+                mkdir -p tmp-apk
+                gh run download "$LAST_APK_RUN" --name powerfin-android-release-apks --dir tmp-apk
+                while IFS= read -r -d '' f; do
+                  base=$(basename "$f")
+                  case "$base" in
+                    *arm64-v8a*) cp "$f" release-assets/powerfin-android-arm64-v8a.apk ;;
+                    *armeabi-v7a*) cp "$f" release-assets/powerfin-android-armeabi-v7a.apk ;;
+                  esac
+                done < <(find tmp-apk -type f -name '*.apk' -print0)
+                if [ -f release-assets/powerfin-android-arm64-v8a.apk ] && [ -f release-assets/powerfin-android-armeabi-v7a.apk ]; then
+                  ARM64_SIZE=$(du -h release-assets/powerfin-android-arm64-v8a.apk | awk '{print $1}')
+                  ARMV7_SIZE=$(du -h release-assets/powerfin-android-armeabi-v7a.apk | awk '{print $1}')
+                  APK_NOTE="\`powerfin-android-arm64-v8a.apk\` (${ARM64_SIZE}) and \`powerfin-android-armeabi-v7a.apk\` (${ARMV7_SIZE}) from CI run \`${LAST_APK_RUN}\`."
+                fi
               fi
             fi
           fi

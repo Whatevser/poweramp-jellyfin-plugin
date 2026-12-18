@@ -1571,32 +1571,29 @@ private fun PowerfinScreen() {
                     Text("Uncached Playback Strategy", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         PlaybackStrategy.entries.forEach { strat ->
-                            val strategyAvailable = !config.requiresPowerfinNetworkProxy ||
-                                strat == PlaybackStrategy.PROGRESSIVE_BURST_CACHE
-                            val effectiveStrategy = if (config.requiresPowerfinNetworkProxy) {
-                                PlaybackStrategy.PROGRESSIVE_BURST_CACHE
-                            } else {
-                                config.playbackStrategy
-                            }
                             FilterChip(
-                                selected = effectiveStrategy == strat,
-                                enabled = strategyAvailable,
+                                selected = config.playbackStrategy == strat,
                                 onClick = {
-                                    db.saveConfig(config.copy(playbackStrategy = strat))
-                                    notifyProviderChanged()
-                                    refreshState()
+                                    if (strat != config.playbackStrategy) {
+                                        db.saveConfig(config.copy(playbackStrategy = strat))
+                                        notifyProviderChanged(forceRescan = true, cause = "playback_strategy_changed")
+                                        refreshState()
+                                        statusMessage = "Switched playback strategy to ${strat.label}. Rescanning Poweramp."
+                                    }
                                 },
                                 label = { Text(strat.label) }
                             )
                         }
                     }
-                    if (config.requiresPowerfinNetworkProxy) {
-                        Text(
-                            text = "Forward/reverse proxy auth is active, so Direct Stream is disabled and audio routes through Progressive Burst-Cache.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
+                    Text(
+                        text = if (config.playbackStrategy == PlaybackStrategy.DIRECT_STREAM_PLUS_CACHE) {
+                            "Streams live transcodes immediately through Powerfin's local bridge — works with Forward & Reverse Proxies, caches in 1x data, and plays cached tracks 100% offline."
+                        } else {
+                            "Legacy FUSE ProxyFD mode waits for exact transcoded size before starting playback. Switch to Live Stream + Cache for instant live transcoding (proxy-safe)."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
 
                     val transcodingAvailable = config.isConfigured &&
                         config.serverMode == ServerMode.POWERFIN_PLUGIN &&

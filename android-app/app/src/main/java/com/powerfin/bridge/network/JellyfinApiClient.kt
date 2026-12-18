@@ -129,7 +129,7 @@ class JellyfinApiClient {
 
     fun buildJellyfinAuthValue(deviceId: String, accessToken: String? = null): String {
         val safeDevice = Build.MODEL.replace("\"", "").ifBlank { "Android" }
-        val base = """MediaBrowser Client="Powerfin", Device="$safeDevice", DeviceId="$deviceId", Version="1.1.0""""
+        val base = """MediaBrowser Client="Powerfin", Device="$safeDevice", DeviceId="$deviceId", Version="1.1.1""""
         return if (!accessToken.isNullOrBlank()) """$base, Token="$accessToken"""" else base
     }
 
@@ -764,6 +764,9 @@ class JellyfinApiClient {
         val builder = Request.Builder()
             .url(buildAudioUrl(config, track, includeTokenQuery = false))
             .applyProxyAndAuthHeaders(config)
+            // Prevent OkHttp and reverse proxies (nginx/Cloudflare) from gzip-encoding binary audio
+            // or stripping Content-Length / stalling live chunks.
+            .header("Accept-Encoding", "identity")
             .get()
         if (!rangeHeader.isNullOrBlank()) {
             builder.header("Range", rangeHeader)
@@ -1080,6 +1083,12 @@ private class ProxyTlsSocket(
     override fun getLocalSocketAddress(): SocketAddress? = active().localSocketAddress
     override fun shutdownInput() = active().shutdownInput()
     override fun shutdownOutput() = active().shutdownOutput()
+    override fun isInputShutdown(): Boolean = active().isInputShutdown
+    override fun isOutputShutdown(): Boolean = active().isOutputShutdown
+    override fun setSendBufferSize(size: Int) { active().sendBufferSize = size }
+    override fun getSendBufferSize(): Int = active().sendBufferSize
+    override fun setReceiveBufferSize(size: Int) { active().receiveBufferSize = size }
+    override fun getReceiveBufferSize(): Int = active().receiveBufferSize
 
     override fun close() {
         val ssl = tlsSocket

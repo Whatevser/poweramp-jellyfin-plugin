@@ -23,7 +23,6 @@ import com.powerfin.bridge.data.PlaybackStrategy
 import com.powerfin.bridge.data.PowerfinDatabase
 import com.powerfin.bridge.data.TrackEntity
 import com.powerfin.bridge.network.JellyfinApiClient
-import com.powerfin.bridge.workers.TrackDownloadWorker
 import java.io.File
 import java.io.FileNotFoundException
 import java.net.URLEncoder
@@ -59,7 +58,7 @@ class PowerfinDocumentsProvider : DocumentsProvider() {
         val ctx = context ?: return false
         db = PowerfinDatabase.getInstance(ctx)
         cacheManager = TrackCacheManager(ctx)
-        localAudioServer = LocalCachedAudioServer(db, cacheManager)
+        localAudioServer = LocalCachedAudioServer(db, cacheManager, api)
         return true
     }
 
@@ -303,8 +302,9 @@ class PowerfinDocumentsProvider : DocumentsProvider() {
     /**
      * Handles official Poweramp Track Provider ContentProvider.call() methods:
      * - CALL_GET_URL ("com.maxmpz.audioplayer:get_url"):
-     *     If the track is cached locally -> returns 127.0.0.1 loopback URL (plays 100% OFFLINE!).
-     *     If uncached & online -> triggers background caching and returns direct Jellyfin stream URL.
+     *     Routes through Powerfin's 127.0.0.1 streaming+caching bridge:
+     *     - Cached locally -> 100% offline with exact HTTP 206 seeking.
+     *     - Uncached & online -> live-streams through Forward/Reverse Proxy settings and caches in 1x data.
      * - CALL_GET_DIR_METADATA ("com.maxmpz.audioplayer:get_dir_metadata"):
      *     Returns EXTRA_ANCESTORS (String[] of ancestor docIds) per Poweramp API spec.
      * - CALL_RESCAN ("com.maxmpz.audioplayer:rescan"):
@@ -331,10 +331,10 @@ class PowerfinDocumentsProvider : DocumentsProvider() {
         val trackId = docId.removePrefix(PREFIX_TRACK)
         val track = db.getTrackById(trackId) ?: return null
 
-        // Offline-first! If cached on disk, serve over loopback 127.0.0.1 so Dynamic URL mode plays 100% offline.
+        // Offline-first! If cached on disk, serve over loopback 127.0.0.1 so playback works 100% offline.
         if (cacheManager.getCachedAudioFile(track) != null) {
             db.touchTrackAccess(track.id)
-            val localUrl = localAudioServer.buildCachedTrackUrl(track.id)
+            val localUrl = localAudioServer.buildTrackUrl(track.id)
             return Bundle().apply {
                 putString(PowerampTrackProviderConsts.COLUMN_URL, localUrl)
                 putString(PowerampTrackProviderConsts.COLUMN_HTTP_METHOD, "GET")
@@ -348,16 +348,11 @@ class PowerfinDocumentsProvider : DocumentsProvider() {
         val config = db.loadConfig()
         if (!config.isConfigured) return null
 
-        // Trigger permanent background download so subsequent plays are 100% offline
-        context?.let { TrackDownloadWorker.enqueueTracks(it, listOf(track.id)) }
-
-        val streamUrl = api.buildAudioUrl(config, track, includeTokenQuery = true)
+        // Route uncached streaming through the local 127.0.0.1 bridge so Forward/Reverse Proxy auth,
+        // live chunked transcodes, connection pooling, and single-pass offline caching all work together.
+        val localUrl = localAudioServer.buildTrackUrl(track.id)
         return Bundle().apply {
-            putString(PowerampTrackProviderConsts.COLUMN_URL, streamUrl)
-            putString(
-                PowerampTrackProviderConsts.COLUMN_HEADERS,
-                "Authorization: ${api.buildJellyfinAuthValue(config.deviceId, config.accessToken)}\r\n"
-            )
+            putString(PowerampTrackProviderConsts.COLUMN_URL, localUrl)
             putString(PowerampTrackProviderConsts.COLUMN_HTTP_METHOD, "GET")
         }
     }
@@ -456,8 +451,7 @@ class PowerfinDocumentsProvider : DocumentsProvider() {
         track: TrackEntity,
         includeLyrics: Boolean
     ) {
-        val useDynamicUrl = !config.requiresPowerfinNetworkProxy &&
-            config.playbackStrategy == PlaybackStrategy.DIRECT_STREAM_PLUS_CACHE
+        val useDynamicUrl = config.playbackStrategy == PlaybackStrategy.DIRECT_STREAM_PLUS_CACHE
 
         val extraPaFlags = if (track.hasLyrics || !track.lyrics.isNullOrBlank()) {
             PowerampTrackProviderConsts.FLAG_HAS_LYRICS
