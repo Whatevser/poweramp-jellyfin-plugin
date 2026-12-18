@@ -6,6 +6,15 @@
     "overview": "Companion Jellyfin 12.x plugin for Poweramp Track Provider integration.",
     "owner": "powerfin",
     "category": "General",
-    "versions": []
+    "versions": [
+      {
+        "version": "1.0.4.0",
+        "changelog": "Automated plugin build 1.0.4.0",
+        "targetAbi": "12.4.0.0",
+        "sourceUrl": "https://github.com/Whatevser/poweramp-jellyfin-plugin/releases/download/build-20261218-094253/Jellyfin.Plugin.Powerfin_1.0.4.0.zip",
+        "checksum": "bcfc02d2104cd9bcd34b9c757bc830a2",
+        "timestamp": "2026-12-18T09:43:17Z"
+      }
+    ]
   }
 ]
