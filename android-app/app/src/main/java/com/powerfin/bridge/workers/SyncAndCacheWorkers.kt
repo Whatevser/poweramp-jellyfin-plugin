@@ -1,7 +1,6 @@
 package com.powerfin.bridge.workers
 
 import android.content.Context
-import android.provider.DocumentsContract
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.Data
@@ -16,12 +15,13 @@ import com.powerfin.bridge.cache.TrackCacheManager
 import com.powerfin.bridge.data.PowerfinDatabase
 import com.powerfin.bridge.data.ServerMode
 import com.powerfin.bridge.network.JellyfinApiClient
-import com.powerfin.bridge.provider.PowerfinDocumentsProvider
+import com.powerfin.bridge.provider.PowerampScannerHelper
 import java.util.concurrent.TimeUnit
 
 /**
  * Syncs Jellyfin music catalog (using Powerfin Plugin delta-sync if present,
- * or standard Jellyfin 10.11/12.x paginated REST API otherwise).
+ * or standard Jellyfin 10.11/12.x paginated REST API otherwise), then prefetches
+ * lightweight album artwork (no MP3s) so covers display offline.
  */
 class LibrarySyncWorker(
     appContext: Context,
@@ -43,15 +43,21 @@ class LibrarySyncWorker(
 
             val updated = config.copy(
                 serverMode = if (outcome.usedPlugin) ServerMode.POWERFIN_PLUGIN else ServerMode.STANDARD_JELLYFIN,
+                pluginVersion = outcome.pluginDiagnostic?.pluginVersion ?: config.pluginVersion,
                 lastSyncCursor = outcome.newCursor.ifBlank { config.lastSyncCursor },
                 lastSyncEpochMs = System.currentTimeMillis()
             )
             db.saveConfig(updated)
 
-            // Notify Android SAF & Poweramp that the virtual library tree updated
-            val rootUri = DocumentsContract.buildRootsUri("${applicationContext.packageName}.documents")
-            applicationContext.contentResolver.notifyChange(rootUri, null)
+            if (updated.autoCacheAlbumArt) {
+                CoverArtCacheWorker.enqueue(applicationContext)
+            }
 
+            PowerampScannerHelper.notifyCacheChanged(
+                applicationContext,
+                forceRescan = true,
+                cause = "library_synced"
+            )
             Result.success()
         } catch (_: Exception) {
             Result.retry()
@@ -91,7 +97,48 @@ class LibrarySyncWorker(
 }
 
 /**
- * Downloads specific tracks (active track + next tracks in album) into the permanent forever-cache.
+ * Lightweight background worker that caches deduplicated album cover JPEGs (~30-60 KB per album)
+ * without downloading any MP3/audio files, so album art always renders offline in Poweramp.
+ */
+class CoverArtCacheWorker(
+    appContext: Context,
+    params: WorkerParameters
+) : CoroutineWorker(appContext, params) {
+
+    override suspend fun doWork(): Result {
+        val cache = TrackCacheManager(applicationContext)
+        val downloaded = cache.prefetchAllAlbumCovers(shouldStop = { isStopped })
+        if (downloaded > 0) {
+            PowerampScannerHelper.notifyCacheChanged(
+                applicationContext,
+                forceRescan = false,
+                cause = "covers_cached"
+            )
+        }
+        return Result.success()
+    }
+
+    companion object {
+        private const val UNIQUE_NAME = "powerfin_cover_art_cache"
+
+        fun enqueue(context: Context) {
+            val constraints = Constraints.Builder()
+                .setRequiredNetworkType(NetworkType.CONNECTED)
+                .build()
+            val req = OneTimeWorkRequestBuilder<CoverArtCacheWorker>()
+                .setConstraints(constraints)
+                .build()
+            WorkManager.getInstance(context).enqueueUniqueWork(
+                UNIQUE_NAME,
+                ExistingWorkPolicy.KEEP,
+                req
+            )
+        }
+    }
+}
+
+/**
+ * Downloads specific tracks (active track + next tracks in album) into the offline audio cache.
  */
 class TrackDownloadWorker(
     appContext: Context,
@@ -132,8 +179,8 @@ class TrackDownloadWorker(
 }
 
 /**
- * Bulk offline downloader ("Cache Entire Library") that progressively downloads every uncached
- * song in the catalog up to the user's configured cache cap (or all songs when Unlimited is enabled).
+ * Bulk offline downloader ("Cache Library") that progressively downloads uncached songs
+ * up to the user's configured cache cap (or all songs when Forever is enabled).
  */
 class FullLibraryCacheWorker(
     appContext: Context,

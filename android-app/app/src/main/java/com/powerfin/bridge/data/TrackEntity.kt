@@ -207,6 +207,18 @@ data class LibraryStats(
     val cachedBytes: Long
 )
 
+data class CoverCacheStats(
+    val cachedCovers: Int,
+    val totalAlbums: Int,
+    val coverBytes: Long
+)
+
+enum class CachedTracksSort(val label: String) {
+    MOST_RECENT("Most Recent"),
+    LARGEST("Largest"),
+    TITLE_AZ("Title A–Z")
+}
+
 data class CacheEvictionPreview(
     val tracksToDelete: Int,
     val bytesToFree: Long
@@ -251,6 +263,8 @@ data class AppConfig(
     val preferredCodec: String = "original",
     val preferredBitrateKbps: Int = 192,
     val precacheNextCount: Int = 2,
+    val autoCacheAlbumArt: Boolean = true,
+    val markCachedInPoweramp: Boolean = true,
 
     // Forward proxy (supports both HTTP and HTTPS proxy endpoints + HTTP Basic auth)
     val forwardProxyEnabled: Boolean = false,

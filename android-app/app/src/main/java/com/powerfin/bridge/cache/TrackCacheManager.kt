@@ -1,6 +1,9 @@
 package com.powerfin.bridge.cache
 
 import android.content.Context
+import android.media.MediaMetadataRetriever
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.ParcelFileDescriptor
@@ -11,9 +14,11 @@ import android.system.OsConstants
 import com.powerfin.bridge.data.AppConfig
 import com.powerfin.bridge.data.CacheEvictionPreview
 import com.powerfin.bridge.data.CachePolicy
+import com.powerfin.bridge.data.CoverCacheStats
 import com.powerfin.bridge.data.PowerfinDatabase
 import com.powerfin.bridge.data.TrackEntity
 import com.powerfin.bridge.network.JellyfinApiClient
+import com.powerfin.bridge.provider.PowerampScannerHelper
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -25,27 +30,36 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Manages Powerfin's persistent audio & cover cache with configurable retention policies:
- *  - FOREVER: keep all played/downloaded songs permanently.
- *  - MAX_SIZE_GB: cap total disk usage and evict least-recently played songs.
- *  - LAST_N_TRACKS: retain only the most recently played/cached N songs.
+ * Manages Powerfin's persistent offline audio & album art cache:
+ *  - Audio cache respects the active [CachePolicy] (FOREVER, MAX_SIZE_GB, LAST_N_TRACKS).
+ *  - Album artwork cache stores lightweight deduplicated JPEGs (~30-60 KB per album) separately
+ *    from MP3s so album art displays reliably even when completely offline.
  *
  * CRITICAL ANDROID DETAIL:
- * Never stores permanent audio inside context.cacheDir (which Android silently evicts under
- * low storage). Uses getExternalFilesDir("audio_cache") with fallback to filesDir("audio_cache").
+ * Never stores permanent data inside context.cacheDir (which Android silently evicts under
+ * low storage). Uses getExternalFilesDir(...) with fallback to filesDir.
  */
 class TrackCacheManager(private val context: Context) {
-    private val db = PowerfinDatabase.getInstance(context)
+    private val appContext = context.applicationContext
+    private val db = PowerfinDatabase.getInstance(appContext)
     private val api = JellyfinApiClient()
     private val downloadLocks = ConcurrentHashMap<String, Any>()
+    private val coverLocks = ConcurrentHashMap<String, Any>()
 
     val audioCacheDir: File
-        get() = (context.getExternalFilesDir("audio_cache") ?: File(context.filesDir, "audio_cache"))
+        get() = (appContext.getExternalFilesDir("audio_cache") ?: File(appContext.filesDir, "audio_cache"))
             .apply { mkdirs() }
 
     val coverCacheDir: File
-        get() = (context.getExternalFilesDir("cover_cache") ?: File(context.filesDir, "cover_cache"))
+        get() = (appContext.getExternalFilesDir("cover_cache") ?: File(appContext.filesDir, "cover_cache"))
             .apply { mkdirs() }
+
+    fun isNetworkAvailable(): Boolean {
+        val cm = appContext.getSystemService(ConnectivityManager::class.java) ?: return true
+        val active = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(active) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
 
     fun getCachedAudioFile(track: TrackEntity): File? {
         if (track.isCached && !track.cachedPath.isNullOrBlank()) {
@@ -66,18 +80,185 @@ class TrackCacheManager(private val context: Context) {
         return null
     }
 
-    fun getOrFetchCoverFile(config: AppConfig, albumId: String): File? {
-        val coverFile = File(coverCacheDir, "$albumId.jpg")
-        if (coverFile.exists() && coverFile.length() > 0L) {
-            return coverFile
+    fun hasLocalCover(albumId: String, trackId: String? = null): Boolean {
+        if (albumId.isNotBlank()) {
+            val albumFile = File(coverCacheDir, "$albumId.jpg")
+            if (albumFile.exists() && albumFile.length() > 0L) return true
         }
-        if (!config.isConfigured) return null
-        return if (api.downloadCover(config, albumId, coverFile)) coverFile else null
+        if (!trackId.isNullOrBlank()) {
+            val trackFile = File(coverCacheDir, "track_$trackId.jpg")
+            if (trackFile.exists() && trackFile.length() > 0L) return true
+        }
+        return false
+    }
+
+    /**
+     * Offline-first cover art lookup for a track:
+     * 1. Local deduplicated album cover (`<albumId>.jpg`)
+     * 2. Local track-specific cover (`track_<trackId>.jpg`)
+     * 3. Embedded cover art extracted offline from the locally cached audio file (if cached)
+     * 4. Remote download from Jellyfin (only if [allowNetwork] && online): tries albumId, then trackId.
+     */
+    fun getCoverFileForTrack(
+        config: AppConfig,
+        track: TrackEntity,
+        allowNetwork: Boolean = true
+    ): File? {
+        val albumFile = if (track.albumId.isNotBlank()) File(coverCacheDir, "${track.albumId}.jpg") else null
+        if (albumFile != null && albumFile.exists() && albumFile.length() > 0L) {
+            return albumFile
+        }
+        val trackFile = File(coverCacheDir, "track_${track.id}.jpg")
+        if (trackFile.exists() && trackFile.length() > 0L) {
+            return trackFile
+        }
+
+        // Try offline extraction from embedded tags if the audio file is already cached on disk
+        val localAudio = getCachedAudioFile(track)
+        if (localAudio != null) {
+            val dest = albumFile ?: trackFile
+            extractEmbeddedArtToFile(localAudio, dest)?.let { return it }
+        }
+
+        if (!allowNetwork || !config.isConfigured || !isNetworkAvailable()) {
+            return null
+        }
+
+        val lockKey = track.albumId.ifBlank { track.id }
+        val lock = coverLocks.computeIfAbsent(lockKey) { Any() }
+        synchronized(lock) {
+            try {
+                if (albumFile != null && albumFile.exists() && albumFile.length() > 0L) return albumFile
+                if (trackFile.exists() && trackFile.length() > 0L) return trackFile
+
+                if (albumFile != null && api.downloadCover(config, track.albumId, albumFile)) {
+                    return albumFile
+                }
+                if (track.id != track.albumId && api.downloadCover(config, track.id, trackFile)) {
+                    // Also mirror under albumId if album had no separate cover so album folders get art too
+                    if (albumFile != null && !albumFile.exists()) {
+                        runCatching { trackFile.copyTo(albumFile, overwrite = false) }
+                    }
+                    return trackFile
+                }
+                return null
+            } finally {
+                coverLocks.remove(lockKey)
+            }
+        }
+    }
+
+    /**
+     * Offline-first cover art lookup for an album folder.
+     */
+    fun getCoverFileForAlbum(
+        config: AppConfig,
+        albumId: String,
+        fallbackTrackId: String? = null,
+        allowNetwork: Boolean = true
+    ): File? {
+        if (albumId.isBlank()) return null
+        val albumFile = File(coverCacheDir, "$albumId.jpg")
+        if (albumFile.exists() && albumFile.length() > 0L) {
+            return albumFile
+        }
+        if (!fallbackTrackId.isNullOrBlank()) {
+            val trackFile = File(coverCacheDir, "track_$fallbackTrackId.jpg")
+            if (trackFile.exists() && trackFile.length() > 0L) {
+                return trackFile
+            }
+            // Try offline embedded art from cached fallback track
+            db.getTrackById(fallbackTrackId)?.let { track ->
+                getCachedAudioFile(track)?.let { audio ->
+                    extractEmbeddedArtToFile(audio, albumFile)?.let { return it }
+                }
+            }
+        }
+
+        if (!allowNetwork || !config.isConfigured || !isNetworkAvailable()) {
+            return null
+        }
+
+        val lock = coverLocks.computeIfAbsent(albumId) { Any() }
+        synchronized(lock) {
+            try {
+                if (albumFile.exists() && albumFile.length() > 0L) return albumFile
+                if (api.downloadCover(config, albumId, albumFile)) {
+                    return albumFile
+                }
+                if (!fallbackTrackId.isNullOrBlank() && fallbackTrackId != albumId) {
+                    if (api.downloadCover(config, fallbackTrackId, albumFile)) {
+                        return albumFile
+                    }
+                }
+                return null
+            } finally {
+                coverLocks.remove(albumId)
+            }
+        }
+    }
+
+    /**
+     * Prefetches lightweight deduplicated album covers for the synced catalog (never downloads MP3s).
+     * Returns the number of covers newly downloaded.
+     */
+    fun prefetchAllAlbumCovers(shouldStop: () -> Boolean = { false }): Int {
+        val config = db.loadConfig()
+        if (!config.isConfigured || !isNetworkAvailable()) return 0
+
+        val albums = db.getAlbumsForCoverPrefetch()
+        var newlyCached = 0
+        for ((albumId, fallbackTrackId) in albums) {
+            if (shouldStop()) break
+            if (hasLocalCover(albumId, fallbackTrackId)) continue
+            val fetched = getCoverFileForAlbum(
+                config = config,
+                albumId = albumId,
+                fallbackTrackId = fallbackTrackId,
+                allowNetwork = true
+            )
+            if (fetched != null) {
+                newlyCached++
+            }
+        }
+        return newlyCached
+    }
+
+    fun getCoverCacheStats(): CoverCacheStats {
+        val totalAlbums = db.getStats().totalAlbums
+        val files = coverCacheDir.listFiles { f -> f.isFile && f.name.endsWith(".jpg") && f.length() > 0L }
+            ?: emptyArray()
+        val albumCoverCount = files.count { !it.name.startsWith("track_") }
+        val totalBytes = files.sumOf { it.length() }
+        return CoverCacheStats(
+            cachedCovers = albumCoverCount.coerceAtMost(totalAlbums.coerceAtLeast(albumCoverCount)),
+            totalAlbums = totalAlbums,
+            coverBytes = totalBytes
+        )
+    }
+
+    private fun extractEmbeddedArtToFile(audioFile: File, destFile: File): File? {
+        return runCatching {
+            val mmr = MediaMetadataRetriever()
+            try {
+                mmr.setDataSource(audioFile.absolutePath)
+                val pic = mmr.embeddedPicture ?: return null
+                if (pic.isEmpty()) return null
+                val tmp = File(destFile.parentFile, "${destFile.name}.tmp")
+                tmp.writeBytes(pic)
+                if (tmp.renameTo(destFile)) destFile else {
+                    tmp.copyTo(destFile, overwrite = true)
+                    tmp.delete()
+                    destFile
+                }
+            } finally {
+                runCatching { mmr.release() }
+            }
+        }.getOrNull()
     }
 
     /**
      * Computes which currently cached tracks would be evicted if [candidateConfig] is applied.
-     * Used by the UI to warn the user before applying tighter cache limits or importing settings.
      */
     fun computeTracksToEvict(candidateConfig: AppConfig): List<TrackEntity> {
         return when (candidateConfig.cachePolicy) {
@@ -113,9 +294,6 @@ class TrackCacheManager(private val context: Context) {
         )
     }
 
-    /**
-     * Returns true when bulk downloading should stop because the active cache cap is already full.
-     */
     fun isCacheCapReached(config: AppConfig): Boolean {
         val stats = db.getStats()
         return when (config.cachePolicy) {
@@ -132,9 +310,10 @@ class TrackCacheManager(private val context: Context) {
 
     /**
      * Opens a ParcelFileDescriptor for Poweramp:
-     * - Tier 1 (Cached): Direct kernel ParcelFileDescriptor.open(file). Completely immune to background killing!
-     * - Tier 2 (Uncached): Progressive burst-download proxy FD that downloads the entire file at max
-     *   line speed into a temp file while serving Poweramp immediately, then commits permanently to disk.
+     * - Tier 1 (Cached): Direct kernel ParcelFileDescriptor.open(file). 100% offline & anti-kill!
+     * - Tier 2 (Uncached): Progressive burst-download proxy FD that downloads the full file at max
+     *   line speed into a temp file while serving Poweramp immediately, then commits permanently to disk
+     *   and caches the track's album cover.
      */
     @Throws(IOException::class)
     fun openTrackForPoweramp(track: TrackEntity): ParcelFileDescriptor {
@@ -148,8 +327,11 @@ class TrackCacheManager(private val context: Context) {
         if (!config.isConfigured) {
             throw IOException("Powerfin server is not configured")
         }
+        if (!isNetworkAvailable()) {
+            throw IOException("Track is not cached and device is offline")
+        }
 
-        val storageManager = context.getSystemService(StorageManager::class.java)
+        val storageManager = appContext.getSystemService(StorageManager::class.java)
             ?: throw IOException("StorageManager unavailable")
 
         val ext = resolveCacheExtension(config, track)
@@ -165,6 +347,8 @@ class TrackCacheManager(private val context: Context) {
             onCommitted = { committedFile ->
                 db.markTrackCached(track.id, committedFile.absolutePath, committedFile.length())
                 enforceCacheCapIfEnabled(db.loadConfig())
+                runCatching { getCoverFileForTrack(config, track, allowNetwork = true) }
+                PowerampScannerHelper.notifyCacheChanged(appContext, forceRescan = false, cause = "track_cached")
             }
         )
 
@@ -175,14 +359,14 @@ class TrackCacheManager(private val context: Context) {
         )
     }
 
-    /**
-     * Downloads a track completely in the background (used for next-track pre-caching,
-     * direct-stream parallel caching, and "Cache All" bulk offline mode).
-     */
     fun downloadTrackToForeverCache(track: TrackEntity): Boolean {
-        if (getCachedAudioFile(track) != null) return true
+        if (getCachedAudioFile(track) != null) {
+            val cfg = db.loadConfig()
+            runCatching { getCoverFileForTrack(cfg, track, allowNetwork = true) }
+            return true
+        }
         val config = db.loadConfig()
-        if (!config.isConfigured) return false
+        if (!config.isConfigured || !isNetworkAvailable()) return false
 
         val lock = downloadLocks.computeIfAbsent(track.id) { Any() }
         synchronized(lock) {
@@ -216,10 +400,9 @@ class TrackCacheManager(private val context: Context) {
                 db.markTrackCached(track.id, finalFile.absolutePath, finalFile.length())
                 enforceCacheCapIfEnabled(config)
 
-                // Also pre-fetch deduplicated album cover once
-                if (track.hasCover) {
-                    getOrFetchCoverFile(config, track.albumId)
-                }
+                // Always cache album/track cover alongside the audio file
+                runCatching { getCoverFileForTrack(config, track, allowNetwork = true) }
+                PowerampScannerHelper.notifyCacheChanged(appContext, forceRescan = false, cause = "track_downloaded")
                 true
             } catch (_: Exception) {
                 tmpFile.delete()
@@ -230,6 +413,14 @@ class TrackCacheManager(private val context: Context) {
         }
     }
 
+    fun evictSingleTrack(trackId: String): Boolean {
+        val track = db.getTrackById(trackId) ?: return false
+        track.cachedPath?.let { path -> runCatching { File(path).delete() } }
+        db.markTrackUncached(track.id)
+        PowerampScannerHelper.notifyCacheChanged(appContext, forceRescan = true, cause = "track_evicted")
+        return true
+    }
+
     fun enforceCacheCapIfEnabled(config: AppConfig): Int {
         val victims = computeTracksToEvict(config)
         for (track in victims) {
@@ -238,12 +429,16 @@ class TrackCacheManager(private val context: Context) {
             }
             db.markTrackUncached(track.id)
         }
+        if (victims.isNotEmpty()) {
+            PowerampScannerHelper.notifyCacheChanged(appContext, forceRescan = true, cause = "cache_cap_enforced")
+        }
         return victims.size
     }
 
     fun clearAllCachedAudio() {
         audioCacheDir.listFiles()?.forEach { runCatching { it.delete() } }
         db.clearAllCacheFlags()
+        PowerampScannerHelper.notifyCacheChanged(appContext, forceRescan = true, cause = "cache_cleared")
     }
 
     private fun resolveCacheExtension(config: AppConfig, track: TrackEntity): String {
@@ -262,13 +457,6 @@ class TrackCacheManager(private val context: Context) {
     }
 }
 
-/**
- * Progressive burst-download ProxyFileDescriptorCallback:
- * Immediately downloads the entire audio file at maximum network speed into [partFile],
- * serving Poweramp's read/seek calls directly out of [partFile] as bytes arrive.
- * Once 100% downloaded (typically 1-3s), atomically commits [partFile] -> [finalFile]
- * so the track is permanently cached according to the active CachePolicy.
- */
 private class ProgressiveCacheProxyCallback(
     private val api: JellyfinApiClient,
     private val config: AppConfig,
@@ -284,8 +472,12 @@ private class ProgressiveCacheProxyCallback(
     private val downloadFinished = AtomicBoolean(false)
     private val downloadFailed = AtomicBoolean(false)
     private val released = AtomicBoolean(false)
+
     @Volatile
     private var readerFile: RandomAccessFile? = null
+
+    @Volatile
+    private var readerIsFinal: Boolean = false
 
     init {
         startBurstDownload()
@@ -392,13 +584,14 @@ private class ProgressiveCacheProxyCallback(
             throw ErrnoException("onRead", OsConstants.EIO)
         }
 
-        val activeFile = if (finalFile.exists()) finalFile else partFile
+        val usingFinal = finalFile.exists()
+        val activeFile = if (usingFinal) finalFile else partFile
         if (!activeFile.exists()) {
             throw ErrnoException("onRead", OsConstants.ENOENT)
         }
 
         return try {
-            val raf = ensureReader(activeFile)
+            val raf = ensureReader(activeFile, usingFinal)
             val fileLen = raf.length()
             if (offset >= fileLen) {
                 0
@@ -413,19 +606,22 @@ private class ProgressiveCacheProxyCallback(
     }
 
     @Synchronized
-    private fun ensureReader(file: File): RandomAccessFile {
+    private fun ensureReader(file: File, isFinal: Boolean): RandomAccessFile {
         val current = readerFile
         if (current != null) {
-            if (file == finalFile && partFile.exists().not()) {
+            // Reopen ONCE when transitioning from .part to finalFile
+            if (isFinal && !readerIsFinal) {
                 runCatching { current.close() }
                 val fresh = RandomAccessFile(file, "r")
                 readerFile = fresh
+                readerIsFinal = true
                 return fresh
             }
             return current
         }
         val fresh = RandomAccessFile(file, "r")
         readerFile = fresh
+        readerIsFinal = isFinal
         return fresh
     }
 
@@ -435,6 +631,7 @@ private class ProgressiveCacheProxyCallback(
         synchronized(this) {
             runCatching { readerFile?.close() }
             readerFile = null
+            readerIsFinal = false
         }
     }
 }

@@ -259,12 +259,13 @@ class PowerfinDatabase private constructor(context: Context) :
     }
 
     fun findTrackByTitleAndArtist(title: String, artist: String?): TrackEntity? {
+        val cleanTitle = title.removeSuffix(" [Offline]").trim()
         val sql = if (!artist.isNullOrBlank()) {
             "SELECT * FROM tracks WHERE LOWER(title) = LOWER(?) AND (LOWER(artist) = LOWER(?) OR LOWER(album_artist) = LOWER(?)) LIMIT 1"
         } else {
             "SELECT * FROM tracks WHERE LOWER(title) = LOWER(?) LIMIT 1"
         }
-        val args = if (!artist.isNullOrBlank()) arrayOf(title, artist, artist) else arrayOf(title)
+        val args = if (!artist.isNullOrBlank()) arrayOf(cleanTitle, artist, artist) else arrayOf(cleanTitle)
         readableDatabase.rawQuery(sql, args).use { c ->
             return if (c.moveToFirst()) c.toTrackEntity() else null
         }
@@ -314,15 +315,53 @@ class PowerfinDatabase private constructor(context: Context) :
         return list
     }
 
-    fun getCachedTracks(): List<TrackEntity> {
+    fun getCachedTracks(sort: CachedTracksSort = CachedTracksSort.MOST_RECENT): List<TrackEntity> {
+        val orderClause = when (sort) {
+            CachedTracksSort.MOST_RECENT -> "last_accessed_ms DESC, title COLLATE NOCASE ASC"
+            CachedTracksSort.LARGEST -> "cached_size DESC, last_accessed_ms DESC"
+            CachedTracksSort.TITLE_AZ -> "title COLLATE NOCASE ASC, album_artist COLLATE NOCASE ASC"
+        }
         val list = ArrayList<TrackEntity>()
         readableDatabase.rawQuery(
-            "SELECT * FROM tracks WHERE is_cached = 1 ORDER BY album_artist COLLATE NOCASE ASC, album COLLATE NOCASE ASC, disc_number ASC, track_number ASC",
+            "SELECT * FROM tracks WHERE is_cached = 1 ORDER BY $orderClause",
             null
         ).use { c ->
             while (c.moveToNext()) list.add(c.toTrackEntity())
         }
         return list
+    }
+
+    /**
+     * Returns one (albumId, representativeTrackId) pair per distinct album in the catalog
+     * for lightweight album cover art prefetching (never downloads MP3/audio files).
+     */
+    fun getAlbumsForCoverPrefetch(): List<Pair<String, String>> {
+        val list = ArrayList<Pair<String, String>>()
+        readableDatabase.rawQuery(
+            "SELECT album_id, MIN(id) FROM tracks WHERE album_id != '' GROUP BY album_id",
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                list.add(c.getString(0) to c.getString(1))
+            }
+        }
+        return list
+    }
+
+    fun getCacheStateModifiedMs(): Long =
+        getSetting(KEY_CACHE_STATE_MODIFIED_MS, "0").toLongOrNull() ?: 0L
+
+    fun bumpCacheStateModifiedMs(): Long {
+        val now = System.currentTimeMillis()
+        putSetting(KEY_CACHE_STATE_MODIFIED_MS, now.toString())
+        return now
+    }
+
+    fun bumpAllCachedTracksModifiedMs() {
+        val now = System.currentTimeMillis()
+        val cv = ContentValues().apply { put("modified_ms", now) }
+        writableDatabase.update("tracks", cv, "is_cached = 1", null)
+        putSetting(KEY_CACHE_STATE_MODIFIED_MS, now.toString())
     }
 
     fun getUncachedTrackIds(limit: Int = 10_000): List<String> {
@@ -359,27 +398,34 @@ class PowerfinDatabase private constructor(context: Context) :
     }
 
     fun markTrackCached(id: String, path: String, sizeBytes: Long) {
+        val now = System.currentTimeMillis()
         val cv = ContentValues().apply {
             put("is_cached", 1)
             put("cached_path", path)
             put("cached_size", sizeBytes)
-            put("last_accessed_ms", System.currentTimeMillis())
+            put("last_accessed_ms", now)
+            put("modified_ms", now)
         }
         writableDatabase.update("tracks", cv, "id = ?", arrayOf(id))
+        putSetting(KEY_CACHE_STATE_MODIFIED_MS, now.toString())
     }
 
     fun markTrackUncached(id: String) {
+        val now = System.currentTimeMillis()
         val cv = ContentValues().apply {
             put("is_cached", 0)
             putNull("cached_path")
             put("cached_size", 0L)
+            put("modified_ms", now)
         }
         writableDatabase.update("tracks", cv, "id = ?", arrayOf(id))
+        putSetting(KEY_CACHE_STATE_MODIFIED_MS, now.toString())
     }
 
     fun touchTrackAccess(id: String) {
+        val now = System.currentTimeMillis()
         val cv = ContentValues().apply {
-            put("last_accessed_ms", System.currentTimeMillis())
+            put("last_accessed_ms", now)
         }
         writableDatabase.update("tracks", cv, "id = ?", arrayOf(id))
     }
@@ -393,12 +439,15 @@ class PowerfinDatabase private constructor(context: Context) :
     }
 
     fun clearAllCacheFlags() {
+        val now = System.currentTimeMillis()
         val cv = ContentValues().apply {
             put("is_cached", 0)
             putNull("cached_path")
             put("cached_size", 0L)
+            put("modified_ms", now)
         }
-        writableDatabase.update("tracks", cv, null, null)
+        writableDatabase.update("tracks", cv, "is_cached = 1", null)
+        putSetting(KEY_CACHE_STATE_MODIFIED_MS, now.toString())
     }
 
     fun getStats(): LibraryStats {
@@ -465,6 +514,7 @@ class PowerfinDatabase private constructor(context: Context) :
     companion object {
         private const val DB_NAME = "powerfin_catalog.db"
         private const val DB_VERSION = 1
+        private const val KEY_CACHE_STATE_MODIFIED_MS = "runtime_cache_state_modified_ms"
 
         @Volatile
         private var instance: PowerfinDatabase? = null

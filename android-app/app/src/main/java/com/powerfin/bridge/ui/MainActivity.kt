@@ -7,7 +7,6 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.os.PowerManager
-import android.provider.DocumentsContract
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -23,6 +22,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -67,6 +68,8 @@ import com.powerfin.bridge.cache.TrackCacheManager
 import com.powerfin.bridge.data.AppConfig
 import com.powerfin.bridge.data.CacheEvictionPreview
 import com.powerfin.bridge.data.CachePolicy
+import com.powerfin.bridge.data.CachedTracksSort
+import com.powerfin.bridge.data.CoverCacheStats
 import com.powerfin.bridge.data.HttpScheme
 import com.powerfin.bridge.data.PluginDiagnostic
 import com.powerfin.bridge.data.PluginHealthState
@@ -75,13 +78,19 @@ import com.powerfin.bridge.data.PowerfinDatabase
 import com.powerfin.bridge.data.ServerMode
 import com.powerfin.bridge.data.ServerUrlHelper
 import com.powerfin.bridge.data.SettingsBackupCodec
+import com.powerfin.bridge.data.TrackEntity
 import com.powerfin.bridge.network.JellyfinApiClient
+import com.powerfin.bridge.provider.PowerampScannerHelper
+import com.powerfin.bridge.workers.CoverArtCacheWorker
 import com.powerfin.bridge.workers.FullLibraryCacheWorker
 import com.powerfin.bridge.workers.LibrarySyncWorker
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.DecimalFormat
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -121,6 +130,13 @@ private fun PowerfinScreen() {
 
     var config by remember { mutableStateOf(db.loadConfig()) }
     var stats by remember { mutableStateOf(db.getStats()) }
+    var coverStats by remember { mutableStateOf(cacheManager.getCoverCacheStats()) }
+
+    // Cached Tracks browser overlay (Requirement #2)
+    var showCachedTracksScreen by remember { mutableStateOf(false) }
+    var cachedTracksSort by remember { mutableStateOf(CachedTracksSort.MOST_RECENT) }
+    var cachedTracksList by remember { mutableStateOf<List<TrackEntity>>(emptyList()) }
+    var cachingCoversNow by remember { mutableStateOf(false) }
 
     // Structured Server URL fields (TODO #3)
     var serverScheme by remember { mutableStateOf(config.serverScheme) }
@@ -212,17 +228,28 @@ private fun PowerfinScreen() {
         val loaded = db.loadConfig()
         config = loaded
         stats = db.getStats()
+        coverStats = cacheManager.getCoverCacheStats()
         batteryExempt = powerManager?.isIgnoringBatteryOptimizations(context.packageName) == true
         if (reloadInputs) {
             syncInputsFromConfig(loaded)
         }
+        if (showCachedTracksScreen) {
+            cachedTracksList = db.getCachedTracks(cachedTracksSort)
+        }
     }
 
-    fun notifyProviderChanged() {
-        runCatching {
-            val rootUri = DocumentsContract.buildRootsUri("${context.packageName}.documents")
-            context.contentResolver.notifyChange(rootUri, null)
+    fun openCachedTracks(sort: CachedTracksSort = cachedTracksSort) {
+        cachedTracksSort = sort
+        showCachedTracksScreen = true
+        scope.launch {
+            cachedTracksList = withContext(Dispatchers.IO) {
+                db.getCachedTracks(sort)
+            }
         }
+    }
+
+    fun notifyProviderChanged(forceRescan: Boolean = false, cause: String = "powerfin_ui_update") {
+        PowerampScannerHelper.notifyCacheChanged(context, forceRescan = forceRescan, cause = cause)
     }
 
     fun runPluginCheck(targetConfig: AppConfig = config) {
@@ -430,6 +457,40 @@ private fun PowerfinScreen() {
         serverPortInput,
         serverBasePathInput
     )
+
+    if (showCachedTracksScreen) {
+        CachedTracksScreen(
+            tracks = cachedTracksList,
+            totalBytes = stats.cachedBytes,
+            sort = cachedTracksSort,
+            onSortChange = { nextSort ->
+                cachedTracksSort = nextSort
+                scope.launch {
+                    cachedTracksList = withContext(Dispatchers.IO) {
+                        db.getCachedTracks(nextSort)
+                    }
+                }
+            },
+            onRemoveTrack = { track ->
+                scope.launch {
+                    withContext(Dispatchers.IO) {
+                        cacheManager.evictSingleTrack(track.id)
+                    }
+                    refreshState()
+                    cachedTracksList = withContext(Dispatchers.IO) {
+                        db.getCachedTracks(cachedTracksSort)
+                    }
+                    statusMessage = "Removed '${track.title}' from offline cache."
+                }
+            },
+            onRescanPoweramp = {
+                notifyProviderChanged(forceRescan = true, cause = "user_rescan_cached")
+                statusMessage = "Requested Poweramp rescan for cached tracks."
+            },
+            onBack = { showCachedTracksScreen = false }
+        )
+        return
+    }
 
     Scaffold(
         topBar = {
@@ -769,11 +830,14 @@ private fun PowerfinScreen() {
                                                     lastSyncEpochMs = System.currentTimeMillis()
                                                 )
                                             )
+                                            if (next.autoCacheAlbumArt) {
+                                                CoverArtCacheWorker.enqueue(context)
+                                            }
                                             sync to finalDiag
                                         }
                                     }
                                     busy = false
-                                    notifyProviderChanged()
+                                    notifyProviderChanged(forceRescan = true, cause = "signin_sync")
                                     refreshState()
                                     result.fold(
                                         onSuccess = { (sync, diag) ->
@@ -813,11 +877,14 @@ private fun PowerfinScreen() {
                                                         lastSyncEpochMs = System.currentTimeMillis()
                                                     )
                                                 )
+                                                if (current.autoCacheAlbumArt) {
+                                                    CoverArtCacheWorker.enqueue(context)
+                                                }
                                                 outcome
                                             }
                                         }
                                         busy = false
-                                        notifyProviderChanged()
+                                        notifyProviderChanged(forceRescan = true, cause = "manual_sync")
                                         refreshState()
                                         res.fold(
                                             onSuccess = { outcome ->
@@ -935,10 +1002,107 @@ private fun PowerfinScreen() {
                         style = MaterialTheme.typography.bodyMedium
                     )
                     Text(
-                        text = "Cached offline: ${stats.cachedTracks} / ${stats.totalTracks} songs (${formatBytes(stats.cachedBytes)})",
+                        text = "Cached audio: ${stats.cachedTracks} / ${stats.totalTracks} songs (${formatBytes(stats.cachedBytes)})",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    Text(
+                        text = "Cached album art (offline metadata): ${coverStats.cachedCovers} / ${coverStats.totalAlbums} albums (${formatBytes(coverStats.coverBytes)})",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = { openCachedTracks(CachedTracksSort.MOST_RECENT) }
+                        ) {
+                            Text("Cached Tracks (${stats.cachedTracks})")
+                        }
+                        OutlinedButton(
+                            enabled = config.isConfigured && !cachingCoversNow,
+                            onClick = {
+                                cachingCoversNow = true
+                                statusMessage = "Caching album artwork for offline browsing (no MP3s downloaded)..."
+                                scope.launch {
+                                    val downloaded = withContext(Dispatchers.IO) {
+                                        cacheManager.prefetchAllAlbumCovers()
+                                    }
+                                    cachingCoversNow = false
+                                    refreshState()
+                                    notifyProviderChanged(forceRescan = downloaded > 0, cause = "covers_prefetched")
+                                    statusMessage = if (downloaded > 0) {
+                                        "Cached $downloaded new album covers (${coverStats.cachedCovers}/${coverStats.totalAlbums} total)."
+                                    } else {
+                                        "All available album covers are already cached offline (${coverStats.cachedCovers}/${coverStats.totalAlbums})."
+                                    }
+                                }
+                            }
+                        ) {
+                            Text(if (cachingCoversNow) "Caching Covers..." else "Cache Album Art")
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Auto-Cache Album Art on Sync", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                "Downloads lightweight album covers (~40 KB each, no MP3s) so artwork shows offline.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = config.autoCacheAlbumArt,
+                            onCheckedChange = { enabled ->
+                                val next = config.copy(autoCacheAlbumArt = enabled)
+                                db.saveConfig(next)
+                                refreshState()
+                                if (enabled && next.isConfigured) {
+                                    CoverArtCacheWorker.enqueue(context)
+                                }
+                            }
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Mark Cached Tracks in Poweramp", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                "Adds [Offline] to cached track titles and keeps Poweramp's Cached Offline folder & playlist synced.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = config.markCachedInPoweramp,
+                            onCheckedChange = { enabled ->
+                                scope.launch {
+                                    withContext(Dispatchers.IO) {
+                                        db.saveConfig(config.copy(markCachedInPoweramp = enabled))
+                                        db.bumpAllCachedTracksModifiedMs()
+                                    }
+                                    refreshState()
+                                    notifyProviderChanged(forceRescan = true, cause = "offline_badge_toggled")
+                                    statusMessage = if (enabled) {
+                                        "Enabled [Offline] badge for cached tracks in Poweramp (rescan requested)."
+                                    } else {
+                                        "Disabled [Offline] badge in Poweramp (rescan requested)."
+                                    }
+                                }
+                            }
+                        )
+                    }
 
                     Text("Cache Retention Mode", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1221,7 +1385,10 @@ private fun PowerfinScreen() {
                         style = MaterialTheme.typography.bodySmall
                     )
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         @SuppressLint("BatteryLife")
                         Button(
                             onClick = {
@@ -1232,6 +1399,14 @@ private fun PowerfinScreen() {
                             }
                         ) {
                             Text(if (batteryExempt) "Battery Settings" else "Disable Battery Limit")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                notifyProviderChanged(forceRescan = true, cause = "manual_poweramp_rescan")
+                                statusMessage = "Sent targeted provider rescan request to Poweramp."
+                            }
+                        ) {
+                            Text("Rescan Poweramp")
                         }
                         OutlinedButton(
                             onClick = {
@@ -1251,6 +1426,134 @@ private fun PowerfinScreen() {
 
             Spacer(modifier = Modifier.height(12.dp))
         }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun CachedTracksScreen(
+    tracks: List<TrackEntity>,
+    totalBytes: Long,
+    sort: CachedTracksSort,
+    onSortChange: (CachedTracksSort) -> Unit,
+    onRemoveTrack: (TrackEntity) -> Unit,
+    onRescanPoweramp: () -> Unit,
+    onBack: () -> Unit
+) {
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Cached Tracks (${tracks.size})", fontWeight = FontWeight.SemiBold) },
+                navigationIcon = {
+                    TextButton(onClick = onBack) {
+                        Text("Back")
+                    }
+                },
+                actions = {
+                    TextButton(onClick = onRescanPoweramp) {
+                        Text("Rescan PA")
+                    }
+                }
+            )
+        }
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .padding(innerPadding)
+                .fillMaxSize()
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(
+                text = "${tracks.size} offline tracks · ${formatBytes(totalBytes)} on disk · Available offline in Poweramp under Folders -> Cached Offline, Playlists -> Cached Offline.m3u8, or marked [Offline].",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                CachedTracksSort.entries.forEach { option ->
+                    FilterChip(
+                        selected = sort == option,
+                        onClick = { onSortChange(option) },
+                        label = { Text(option.label) }
+                    )
+                }
+            }
+
+            if (tracks.isEmpty()) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = MaterialTheme.shapes.medium,
+                    tonalElevation = 1.dp
+                ) {
+                    Text(
+                        text = "No cached audio tracks yet. Play any track in Poweramp or tap 'Cache Library (Wi-Fi)' to save tracks for offline listening.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(16.dp)
+                    )
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(tracks, key = { it.id }) { track ->
+                        ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        text = track.title,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        text = "${track.artist} · ${track.album}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Text(
+                                        text = "${formatBytes(track.cachedSize.takeIf { it > 0L } ?: track.sizeBytes)} · ${formatRelativeTime(track.lastAccessedMs)}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                                TextButton(onClick = { onRemoveTrack(track) }) {
+                                    Text("Remove", color = MaterialTheme.colorScheme.error)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun formatRelativeTime(epochMs: Long): String {
+    if (epochMs <= 0L) return "Cached"
+    val diffMs = (System.currentTimeMillis() - epochMs).coerceAtLeast(0L)
+    val mins = diffMs / 60_000L
+    val hours = mins / 60L
+    val days = hours / 24L
+    return when {
+        mins < 1L -> "Just now"
+        mins < 60L -> "${mins}m ago"
+        hours < 24L -> "${hours}h ago"
+        days < 7L -> "${days}d ago"
+        else -> SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()).format(Date(epochMs))
     }
 }
 

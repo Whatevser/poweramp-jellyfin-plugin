@@ -228,6 +228,24 @@ object SettingsSchema {
             read = { it.precacheNextCount.toString() },
             write = { cfg, v -> cfg.copy(precacheNextCount = (v.toIntOrNull() ?: 2).coerceIn(0, 10)) }
         ),
+        SettingSpec(
+            propertyName = "autoCacheAlbumArt",
+            dbKey = "auto_cache_album_art",
+            backupKey = "autoCacheAlbumArt",
+            defaultValue = "true",
+            backupPolicy = BackupPolicy.INCLUDE,
+            read = { it.autoCacheAlbumArt.toString() },
+            write = { cfg, v -> cfg.copy(autoCacheAlbumArt = !v.equals("false", ignoreCase = true)) }
+        ),
+        SettingSpec(
+            propertyName = "markCachedInPoweramp",
+            dbKey = "mark_cached_in_poweramp",
+            backupKey = "markCachedInPoweramp",
+            defaultValue = "true",
+            backupPolicy = BackupPolicy.INCLUDE,
+            read = { it.markCachedInPoweramp.toString() },
+            write = { cfg, v -> cfg.copy(markCachedInPoweramp = !v.equals("false", ignoreCase = true)) }
+        ),
 
         // --- Forward Proxy (HTTP or HTTPS proxy with optional HTTP Basic credentials) ---
         SettingSpec(

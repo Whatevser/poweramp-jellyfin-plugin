@@ -69,6 +69,8 @@ class SettingsSchemaTest {
             preferredCodec = "opus",
             preferredBitrateKbps = 256,
             precacheNextCount = 4,
+            autoCacheAlbumArt = false,
+            markCachedInPoweramp = false,
             forwardProxyEnabled = true,
             forwardProxyScheme = HttpScheme.HTTPS,
             forwardProxyHost = "proxy.example.com",
