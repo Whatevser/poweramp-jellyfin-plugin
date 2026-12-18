@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "1.1.5.0",
+        "changelog": "Powerfin Bridge 1.1.5.0 — delta sync and cached byte-range transcoding",
+        "targetAbi": "12.4.0.0",
+        "sourceUrl": "https://github.com/Whatevser/poweramp-jellyfin-plugin/releases/download/v1.1.5/Jellyfin.Plugin.Powerfin_1.1.5.0.zip",
+        "checksum": "fe78848d38ca98e7a3e5ea2c980490d4",
+        "timestamp": "2026-12-18T16:37:06Z"
+      },
+      {
         "version": "1.1.4.0",
         "changelog": "Powerfin Bridge 1.1.4.0 — delta sync and cached byte-range transcoding",
         "targetAbi": "12.4.0.0",
