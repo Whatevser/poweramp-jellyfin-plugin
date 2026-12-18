@@ -95,10 +95,26 @@ object SettingsBackupCodec {
         if (!settingsObj.has("cachePolicy") && settingsObj.has("cacheUnlimited")) {
             val unlimited = settingsObj.optBoolean("cacheUnlimited", true)
             updated = updated.copy(
-                cachePolicy = if (unlimited) CachePolicy.FOREVER else CachePolicy.MAX_SIZE_GB
+                cachePolicy = if (unlimited) CachePolicy.FOREVER else CachePolicy.MAX_SIZE_MB
             )
             importedCount++
             knownBackupKeys.add("cacheUnlimited")
+        }
+        if (!settingsObj.has("maxCacheMb") && settingsObj.has("maxCacheGb")) {
+            val legacyGb = settingsObj.optInt("maxCacheGb", 4)
+            updated = updated.copy(
+                maxCacheMb = (legacyGb * 1024).coerceIn(1, AppConfig.MAX_CACHE_MB_LIMIT)
+            )
+            importedCount++
+            knownBackupKeys.add("maxCacheGb")
+        }
+        if (!settingsObj.has("reverseProxyEnabled")) {
+            val hasReverseFields = updated.serverBasePath.isNotBlank() ||
+                updated.reverseProxyBasicUsername.isNotBlank() ||
+                updated.reverseProxyHeaderName.isNotBlank()
+            if (hasReverseFields) {
+                updated = updated.copy(reverseProxyEnabled = true)
+            }
         }
 
         // If the target server changed and the backup didn't include an access token, clear stale session token.

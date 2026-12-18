@@ -31,7 +31,7 @@ import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Manages Powerfin's persistent offline audio & album art cache:
- *  - Audio cache respects the active [CachePolicy] (FOREVER, MAX_SIZE_GB, LAST_N_TRACKS).
+ *  - Audio cache respects the active [CachePolicy] (FOREVER, MAX_SIZE_MB, LAST_N_TRACKS).
  *  - Album artwork cache stores lightweight deduplicated JPEGs (~30-60 KB per album) separately
  *    from MP3s so album art displays reliably even when completely offline.
  *
@@ -264,8 +264,9 @@ class TrackCacheManager(private val context: Context) {
         return when (candidateConfig.cachePolicy) {
             CachePolicy.FOREVER -> emptyList()
 
-            CachePolicy.MAX_SIZE_GB -> {
-                val maxBytes = candidateConfig.maxCacheGb.toLong().coerceAtLeast(1L) * 1024L * 1024L * 1024L
+            CachePolicy.MAX_SIZE_MB -> {
+                val maxBytes = candidateConfig.maxCacheMb.toLong()
+                    .coerceIn(1L, AppConfig.MAX_CACHE_MB_LIMIT.toLong()) * 1024L * 1024L
                 val lruTracks = db.getLeastRecentlyUsedCachedTracks()
                 var currentBytes = lruTracks.sumOf { it.cachedSize }
                 val toEvict = ArrayList<TrackEntity>()
@@ -298,8 +299,9 @@ class TrackCacheManager(private val context: Context) {
         val stats = db.getStats()
         return when (config.cachePolicy) {
             CachePolicy.FOREVER -> false
-            CachePolicy.MAX_SIZE_GB -> {
-                val maxBytes = config.maxCacheGb.toLong().coerceAtLeast(1L) * 1024L * 1024L * 1024L
+            CachePolicy.MAX_SIZE_MB -> {
+                val maxBytes = config.maxCacheMb.toLong()
+                    .coerceIn(1L, AppConfig.MAX_CACHE_MB_LIMIT.toLong()) * 1024L * 1024L
                 stats.cachedBytes >= maxBytes
             }
             CachePolicy.LAST_N_TRACKS -> {

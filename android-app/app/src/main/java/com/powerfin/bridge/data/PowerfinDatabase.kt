@@ -135,8 +135,22 @@ class PowerfinDatabase private constructor(context: Context) :
         if (!stored.containsKey("cache_policy") && stored.containsKey("cache_unlimited")) {
             val unlimited = stored["cache_unlimited"] == "true"
             config = config.copy(
-                cachePolicy = if (unlimited) CachePolicy.FOREVER else CachePolicy.MAX_SIZE_GB
+                cachePolicy = if (unlimited) CachePolicy.FOREVER else CachePolicy.MAX_SIZE_MB
             )
+        }
+        if (!stored.containsKey("max_cache_mb") && stored.containsKey("max_cache_gb")) {
+            val legacyGb = stored["max_cache_gb"]?.toIntOrNull() ?: 4
+            config = config.copy(
+                maxCacheMb = (legacyGb * 1024).coerceIn(1, AppConfig.MAX_CACHE_MB_LIMIT)
+            )
+        }
+        if (!stored.containsKey("reverse_proxy_enabled")) {
+            val hadReverseProxyData = config.serverBasePath.isNotBlank() ||
+                config.reverseProxyBasicUsername.isNotBlank() ||
+                config.reverseProxyHeaderName.isNotBlank()
+            if (hadReverseProxyData) {
+                config = config.copy(reverseProxyEnabled = true)
+            }
         }
 
         if (config.deviceId.isBlank()) {

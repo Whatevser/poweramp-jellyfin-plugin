@@ -17,6 +17,7 @@ on:
 
 permissions:
   contents: write
+  actions: read
 
 concurrency:
   group: jellyfin-plugin-${{ github.ref }}
@@ -40,10 +41,7 @@ jobs:
       - name: Compute Plugin Version
         id: version
         run: |
-          if [[ "${GITHUB_REF_NAME}" == plugin-v* ]]; then
-            RAW="${GITHUB_REF_NAME#plugin-v}"
-            RELEASE_TAG="${GITHUB_REF_NAME}"
-          elif [[ "${GITHUB_REF_NAME}" == v* ]]; then
+          if [[ "${GITHUB_REF_NAME}" == v* ]]; then
             RAW="${GITHUB_REF_NAME#v}"
             RELEASE_TAG="${GITHUB_REF_NAME}"
           else
@@ -99,14 +97,60 @@ jobs:
           name: jellyfin-plugin-powerfin
           path: jellyfin-plugin/Jellyfin.Plugin.Powerfin_*.zip
 
-      - name: Publish Plugin GitHub Release
+      - name: Stage Combined Release Assets (New Plugin + Latest APK)
+        if: github.event_name != 'pull_request'
+        id: stage
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          mkdir -p release-assets
+          cp jellyfin-plugin/Jellyfin.Plugin.Powerfin_*.zip release-assets/
+
+          APK_NOTE="No previous Android APK found to bundle."
+          PREV_APK_TAG=$(gh api "repos/${REPO}/releases?per_page=20" \
+            --jq '[.[] | select(.assets[]? | .name | endswith(".apk"))][0].tag_name // ""')
+
+          if [ -n "$PREV_APK_TAG" ]; then
+            echo "Carrying over latest APK from release ${PREV_APK_TAG}"
+            gh release download "$PREV_APK_TAG" --pattern '*.apk' --dir release-assets --clobber
+            APK_NOTE="Carried over latest signed Android APK from release \`${PREV_APK_TAG}\`."
+          else
+            LAST_APK_RUN=$(gh run list --workflow build-android.yml --status success --limit 1 --json databaseId --jq '.[0].databaseId // ""')
+            if [ -n "$LAST_APK_RUN" ]; then
+              echo "Carrying over latest APK from build-android.yml run ${LAST_APK_RUN}"
+              mkdir -p tmp-apk
+              gh run download "$LAST_APK_RUN" --name powerfin-android-release-apk --dir tmp-apk
+              FIRST_APK=$(find tmp-apk -name '*.apk' | head -n 1)
+              if [ -n "$FIRST_APK" ]; then
+                cp "$FIRST_APK" release-assets/powerfin-android-release.apk
+                APK_NOTE="Carried over latest signed Android APK from CI run \`${LAST_APK_RUN}\`."
+              fi
+            fi
+          fi
+
+          # Normalize carried-over APK filename if needed
+          if [ ! -f release-assets/powerfin-android-release.apk ]; then
+            ANY_APK=$(find release-assets -maxdepth 1 -name '*.apk' | head -n 1)
+            if [ -n "$ANY_APK" ]; then
+              mv "$ANY_APK" release-assets/powerfin-android-release.apk
+            fi
+          fi
+
+          ls -la release-assets
+          echo "apk_note=${APK_NOTE}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish Combined GitHub Release
         if: github.event_name != 'pull_request'
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.version.outputs.release_tag }}
-          name: Powerfin Jellyfin Plugin ${{ steps.version.outputs.version }}
+          name: Powerfin Release (${{ steps.version.outputs.release_tag }})
+          body: |
+            - **Jellyfin Plugin**: Built `${{ steps.package.outputs.zip_name }}` (v${{ steps.version.outputs.version }}, MD5 `${{ steps.package.outputs.md5 }}`)
+            - **Android APK**: ${{ steps.stage.outputs.apk_note }}
           generate_release_notes: true
-          files: jellyfin-plugin/Jellyfin.Plugin.Powerfin_*.zip
+          files: release-assets/*
 
       - name: Update Jellyfin Plugin Repository Manifest
         if: github.event_name != 'pull_request'

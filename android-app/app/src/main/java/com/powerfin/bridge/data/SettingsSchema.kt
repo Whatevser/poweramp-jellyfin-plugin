@@ -175,13 +175,15 @@ object SettingsSchema {
             write = { cfg, v -> cfg.copy(cachePolicy = CachePolicy.fromWire(v)) }
         ),
         SettingSpec(
-            propertyName = "maxCacheGb",
-            dbKey = "max_cache_gb",
-            backupKey = "maxCacheGb",
-            defaultValue = "32",
+            propertyName = "maxCacheMb",
+            dbKey = "max_cache_mb",
+            backupKey = "maxCacheMb",
+            defaultValue = "4096",
             backupPolicy = BackupPolicy.INCLUDE,
-            read = { it.maxCacheGb.toString() },
-            write = { cfg, v -> cfg.copy(maxCacheGb = (v.toIntOrNull() ?: 32).coerceIn(1, 2048)) }
+            read = { it.maxCacheMb.toString() },
+            write = { cfg, v ->
+                cfg.copy(maxCacheMb = (v.toIntOrNull() ?: 4096).coerceIn(1, AppConfig.MAX_CACHE_MB_LIMIT))
+            }
         ),
         SettingSpec(
             propertyName = "maxCachedTracks",
@@ -304,7 +306,16 @@ object SettingsSchema {
             write = { cfg, v -> cfg.copy(forwardProxyPassword = v) }
         ),
 
-        // --- Reverse Proxy Optional Auth / Custom Header ---
+        // --- Reverse Proxy Flag, Base Path & Optional Auth / Custom Header ---
+        SettingSpec(
+            propertyName = "reverseProxyEnabled",
+            dbKey = "reverse_proxy_enabled",
+            backupKey = "reverseProxyEnabled",
+            defaultValue = "false",
+            backupPolicy = BackupPolicy.INCLUDE,
+            read = { it.reverseProxyEnabled.toString() },
+            write = { cfg, v -> cfg.copy(reverseProxyEnabled = v.equals("true", ignoreCase = true)) }
+        ),
         SettingSpec(
             propertyName = "reverseProxyBasicUsername",
             dbKey = "reverse_proxy_basic_username",

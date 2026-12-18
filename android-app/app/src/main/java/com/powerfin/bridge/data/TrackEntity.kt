@@ -36,10 +36,10 @@ enum class CachePolicy(val wireValue: String, val label: String, val description
         label = "Forever (Unlimited)",
         description = "Keep every played song permanently on disk up to your full library."
     ),
-    MAX_SIZE_GB(
-        wireValue = "size_gb",
-        label = "Size Limit (GB)",
-        description = "Keep offline songs up to a storage cap, evicting least-recently played tracks first."
+    MAX_SIZE_MB(
+        wireValue = "size_mb",
+        label = "Size Limit (MB)",
+        description = "Keep offline songs up to a storage cap in MB (max 32,000 MB), evicting least-recently played tracks first."
     ),
     LAST_N_TRACKS(
         wireValue = "last_n_tracks",
@@ -48,8 +48,10 @@ enum class CachePolicy(val wireValue: String, val label: String, val description
     );
 
     companion object {
-        fun fromWire(value: String?): CachePolicy =
-            entries.firstOrNull { it.wireValue == value } ?: FOREVER
+        fun fromWire(value: String?): CachePolicy = when (value) {
+            "size_gb", "size_mb" -> MAX_SIZE_MB
+            else -> entries.firstOrNull { it.wireValue == value } ?: FOREVER
+        }
     }
 }
 
@@ -89,7 +91,8 @@ object ServerUrlHelper {
 
         val formattedHost = if (host.contains(':') && !host.startsWith("[")) "[$host]" else host
         val cleanPort = rawPort.trim().filter { it.isDigit() }
-        val portNum = cleanPort.toIntOrNull()
+        val effectivePort = cleanPort.ifBlank { DEFAULT_JELLYFIN_PORT }
+        val portNum = effectivePort.toIntOrNull()
         val portSuffix = when {
             portNum == null || portNum !in 1..65535 -> ""
             portNum == scheme.defaultPort -> ""
@@ -156,7 +159,7 @@ object ServerUrlHelper {
 
         val resolvedPort = when {
             !explicitPort.isNullOrBlank() -> explicitPort
-            hasExplicitScheme -> "" // Explicit https://domain or http://domain implies standard 443/80 (reverse proxy)
+            hasExplicitScheme -> scheme.defaultPort.toString() // Explicit https://domain -> 443, http://domain -> 80
             else -> fallbackPort
         }
 
@@ -257,7 +260,7 @@ data class AppConfig(
 
     // Cache & playback settings
     val cachePolicy: CachePolicy = CachePolicy.FOREVER,
-    val maxCacheGb: Int = 32,
+    val maxCacheMb: Int = 4096,
     val maxCachedTracks: Int = 100,
     val playbackStrategy: PlaybackStrategy = PlaybackStrategy.PROGRESSIVE_BURST_CACHE,
     val preferredCodec: String = "original",
@@ -274,7 +277,8 @@ data class AppConfig(
     val forwardProxyUsername: String = "",
     val forwardProxyPassword: String = "",
 
-    // Reverse proxy optional authentication / custom header
+    // Reverse proxy (hidden until enabled; supports base path, Basic auth & custom header)
+    val reverseProxyEnabled: Boolean = false,
     val reverseProxyBasicUsername: String = "",
     val reverseProxyBasicPassword: String = "",
     val reverseProxyHeaderName: String = "",
@@ -285,7 +289,12 @@ data class AppConfig(
     val lastSyncEpochMs: Long = 0L
 ) {
     val serverUrl: String
-        get() = ServerUrlHelper.buildUrl(serverScheme, serverHost, serverPort, serverBasePath)
+        get() = ServerUrlHelper.buildUrl(
+            scheme = serverScheme,
+            rawHost = serverHost,
+            rawPort = serverPort,
+            rawBasePath = if (reverseProxyEnabled) serverBasePath else ""
+        )
 
     val isConfigured: Boolean
         get() = serverUrl.isNotBlank() && userId.isNotBlank() && accessToken.isNotBlank()
@@ -299,6 +308,9 @@ data class AppConfig(
      */
     val requiresPowerfinNetworkProxy: Boolean
         get() = (forwardProxyEnabled && forwardProxyHost.isNotBlank()) ||
-            reverseProxyBasicUsername.isNotBlank() ||
-            reverseProxyHeaderName.isNotBlank()
+            (reverseProxyEnabled && (reverseProxyBasicUsername.isNotBlank() || reverseProxyHeaderName.isNotBlank()))
+
+    companion object {
+        const val MAX_CACHE_MB_LIMIT = 32_000
+    }
 }

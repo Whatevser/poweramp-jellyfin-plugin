@@ -136,7 +136,8 @@ class JellyfinApiClient {
         accessTokenOverride: String? = config.accessToken
     ): Request.Builder {
         val jellyfinAuth = buildJellyfinAuthValue(config.deviceId, accessTokenOverride)
-        val hasReverseBasic = config.reverseProxyBasicUsername.isNotBlank() || config.reverseProxyBasicPassword.isNotBlank()
+        val hasReverseBasic = config.reverseProxyEnabled &&
+            (config.reverseProxyBasicUsername.isNotBlank() || config.reverseProxyBasicPassword.isNotBlank())
 
         if (hasReverseBasic) {
             // Send reverse-proxy Basic Auth in Authorization and Jellyfin auth in X-Emby-Authorization
@@ -147,7 +148,10 @@ class JellyfinApiClient {
             header("Authorization", jellyfinAuth)
         }
 
-        if (config.reverseProxyHeaderName.isNotBlank() && config.reverseProxyHeaderValue.isNotBlank()) {
+        if (config.reverseProxyEnabled &&
+            config.reverseProxyHeaderName.isNotBlank() &&
+            config.reverseProxyHeaderValue.isNotBlank()
+        ) {
             runCatching {
                 header(config.reverseProxyHeaderName.trim(), config.reverseProxyHeaderValue)
             }

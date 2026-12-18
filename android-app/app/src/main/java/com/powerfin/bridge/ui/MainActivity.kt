@@ -138,7 +138,10 @@ private fun PowerfinScreen() {
     var cachedTracksList by remember { mutableStateOf<List<TrackEntity>>(emptyList()) }
     var cachingCoversNow by remember { mutableStateOf(false) }
 
-    // Structured Server URL fields (TODO #3)
+    // Collapsible Jellyfin Server & Login spoiler (collapsed by default when already configured)
+    var showServerSpoiler by remember { mutableStateOf(!config.isConfigured) }
+
+    // Structured Server URL fields
     var serverScheme by remember { mutableStateOf(config.serverScheme) }
     var serverHostInput by remember { mutableStateOf(config.serverHost) }
     var serverPortInput by remember { mutableStateOf(config.serverPort) }
@@ -146,21 +149,23 @@ private fun PowerfinScreen() {
     var usernameInput by remember { mutableStateOf(config.username) }
     var passwordInput by remember { mutableStateOf(config.serverPassword) }
 
-    // Proxy & Reverse Proxy fields (TODO #5)
-    var showProxySection by remember { mutableStateOf(config.requiresPowerfinNetworkProxy) }
+    // Forward Proxy & Reverse Proxy toggles + fields (each hidden until ticked)
     var forwardProxyEnabled by remember { mutableStateOf(config.forwardProxyEnabled) }
     var forwardProxyScheme by remember { mutableStateOf(config.forwardProxyScheme) }
     var forwardProxyHostInput by remember { mutableStateOf(config.forwardProxyHost) }
     var forwardProxyPortInput by remember { mutableStateOf(config.forwardProxyPort.toString()) }
     var forwardProxyUserInput by remember { mutableStateOf(config.forwardProxyUsername) }
     var forwardProxyPassInput by remember { mutableStateOf(config.forwardProxyPassword) }
+
+    var reverseProxyEnabled by remember { mutableStateOf(config.reverseProxyEnabled) }
     var reverseBasicUserInput by remember { mutableStateOf(config.reverseProxyBasicUsername) }
     var reverseBasicPassInput by remember { mutableStateOf(config.reverseProxyBasicPassword) }
     var reverseHeaderNameInput by remember { mutableStateOf(config.reverseProxyHeaderName) }
     var reverseHeaderValueInput by remember { mutableStateOf(config.reverseProxyHeaderValue) }
 
-    // Cache controls draft state (TODO #2)
-    var gbSliderVal by remember(config.maxCacheGb) { mutableFloatStateOf(config.maxCacheGb.toFloat()) }
+    // Cache controls draft state (MB up to 32,000 MB & Last N tracks)
+    var mbSliderVal by remember(config.maxCacheMb) { mutableFloatStateOf(config.maxCacheMb.toFloat()) }
+    var maxCacheMbInput by remember(config.maxCacheMb) { mutableStateOf(config.maxCacheMb.toString()) }
     var maxTracksInput by remember(config.maxCachedTracks) { mutableStateOf(config.maxCachedTracks.toString()) }
     var pendingDestructive by remember { mutableStateOf<PendingDestructiveAction?>(null) }
 
@@ -192,15 +197,15 @@ private fun PowerfinScreen() {
         forwardProxyPortInput = cfg.forwardProxyPort.toString()
         forwardProxyUserInput = cfg.forwardProxyUsername
         forwardProxyPassInput = cfg.forwardProxyPassword
+        reverseProxyEnabled = cfg.reverseProxyEnabled
         reverseBasicUserInput = cfg.reverseProxyBasicUsername
         reverseBasicPassInput = cfg.reverseProxyBasicPassword
         reverseHeaderNameInput = cfg.reverseProxyHeaderName
         reverseHeaderValueInput = cfg.reverseProxyHeaderValue
-        gbSliderVal = cfg.maxCacheGb.toFloat()
+        mbSliderVal = cfg.maxCacheMb.toFloat()
+        maxCacheMbInput = cfg.maxCacheMb.toString()
         maxTracksInput = cfg.maxCachedTracks.toString()
-        if (cfg.requiresPowerfinNetworkProxy) {
-            showProxySection = true
-        }
+        showServerSpoiler = !cfg.isConfigured
     }
 
     fun buildDraftConfig(base: AppConfig = config): AppConfig {
@@ -217,6 +222,7 @@ private fun PowerfinScreen() {
             forwardProxyPort = (forwardProxyPortInput.trim().toIntOrNull() ?: 8080).coerceIn(1, 65535),
             forwardProxyUsername = forwardProxyUserInput,
             forwardProxyPassword = forwardProxyPassInput,
+            reverseProxyEnabled = reverseProxyEnabled,
             reverseProxyBasicUsername = reverseBasicUserInput,
             reverseProxyBasicPassword = reverseBasicPassInput,
             reverseProxyHeaderName = reverseHeaderNameInput.trim(),
@@ -314,7 +320,8 @@ private fun PowerfinScreen() {
                         }
                     },
                     onCancel = {
-                        gbSliderVal = config.maxCacheGb.toFloat()
+                        mbSliderVal = config.maxCacheMb.toFloat()
+                        maxCacheMbInput = config.maxCacheMb.toString()
                         maxTracksInput = config.maxCachedTracks.toString()
                         onCancelled()
                     }
@@ -452,10 +459,10 @@ private fun PowerfinScreen() {
     }
 
     val resolvedUrlPreview = ServerUrlHelper.buildUrl(
-        serverScheme,
-        serverHostInput,
-        serverPortInput,
-        serverBasePathInput
+        scheme = serverScheme,
+        rawHost = serverHostInput,
+        rawPort = serverPortInput,
+        rawBasePath = if (reverseProxyEnabled) serverBasePathInput else ""
     )
 
     if (showCachedTracksScreen) {
@@ -506,16 +513,28 @@ private fun PowerfinScreen() {
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            // 1. Server Connection, Structured URL, Proxy & Plugin Diagnostics
+            // 1. Server Connection (collapsed under spoiler when already configured) & Plugin Diagnostics
             ElevatedCard(modifier = Modifier.fillMaxWidth()) {
                 Column(
                     modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Text("Jellyfin Server", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Jellyfin Server", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        if (config.isConfigured) {
+                            TextButton(onClick = { showServerSpoiler = !showServerSpoiler }) {
+                                Text(if (showServerSpoiler) "Hide Login" else "Edit Server & Login")
+                            }
+                        }
+                    }
+
                     Text(
                         text = if (config.isConfigured) {
-                            "Connected to ${config.serverName} · Mode: ${config.serverMode.label}"
+                            "Connected to ${config.serverName} (${config.username}) · ${config.serverUrl}\nMode: ${config.serverMode.label}"
                         } else {
                             "Choose HTTP/HTTPS, enter host (port defaults to 8096), and sign in."
                         },
@@ -523,140 +542,102 @@ private fun PowerfinScreen() {
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
 
-                    // Scheme chips (TODO #3)
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("Protocol:", style = MaterialTheme.typography.bodySmall)
-                        HttpScheme.entries.forEach { scheme ->
-                            FilterChip(
-                                selected = serverScheme == scheme,
-                                onClick = { serverScheme = scheme },
-                                label = { Text(scheme.displayPrefix) }
-                            )
-                        }
-                    }
-
-                    // Host input with full-URL paste auto-parsing (TODO #3)
-                    OutlinedTextField(
-                        value = serverHostInput,
-                        onValueChange = { raw ->
-                            val looksLikeHostPort = raw.count { it == ':' } == 1 &&
-                                !raw.startsWith("[") &&
-                                raw.substringAfter(':').let { it.isNotEmpty() && it.all(Char::isDigit) }
-                            if (raw.contains("://") || raw.contains('/') || looksLikeHostPort) {
-                                val parsed = ServerUrlHelper.parseInput(
-                                    raw = raw,
-                                    fallbackScheme = serverScheme,
-                                    fallbackPort = serverPortInput
+                    if (!config.isConfigured || showServerSpoiler) {
+                        // Scheme chips
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Protocol:", style = MaterialTheme.typography.bodySmall)
+                            HttpScheme.entries.forEach { scheme ->
+                                FilterChip(
+                                    selected = serverScheme == scheme,
+                                    onClick = { serverScheme = scheme },
+                                    label = { Text(scheme.displayPrefix) }
                                 )
-                                serverScheme = parsed.scheme
-                                serverHostInput = parsed.host
-                                serverPortInput = parsed.port
-                                if (parsed.basePath.isNotBlank()) {
-                                    serverBasePathInput = parsed.basePath
-                                }
-                            } else {
-                                serverHostInput = raw
                             }
-                        },
-                        label = { Text("Host / Domain or IP (e.g. 192.168.1.50)") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                        }
 
-                    // Separate Port field (default 8096) + Reverse Proxy Standard Port shortcut (TODO #3 & #5)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
+                        // Host input with full-URL / host:port paste auto-parsing
+                        OutlinedTextField(
+                            value = serverHostInput,
+                            onValueChange = { raw ->
+                                val looksLikeHostPort = raw.count { it == ':' } == 1 &&
+                                    !raw.startsWith("[") &&
+                                    raw.substringAfter(':').let { it.isNotEmpty() && it.all(Char::isDigit) }
+                                if (raw.contains("://") || raw.contains('/') || looksLikeHostPort) {
+                                    val parsed = ServerUrlHelper.parseInput(
+                                        raw = raw,
+                                        fallbackScheme = serverScheme,
+                                        fallbackPort = serverPortInput.ifBlank { ServerUrlHelper.DEFAULT_JELLYFIN_PORT }
+                                    )
+                                    serverScheme = parsed.scheme
+                                    serverHostInput = parsed.host
+                                    serverPortInput = parsed.port
+                                    if (parsed.basePath.isNotBlank()) {
+                                        reverseProxyEnabled = true
+                                        serverBasePathInput = parsed.basePath
+                                    }
+                                } else {
+                                    serverHostInput = raw
+                                }
+                            },
+                            label = { Text("Host / Domain or IP (e.g. 192.168.1.50)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        // Clean Port field (defaults to 8096 unless otherwise specified)
                         OutlinedTextField(
                             value = serverPortInput,
                             onValueChange = { input ->
                                 serverPortInput = input.filter { it.isDigit() }.take(5)
                             },
                             label = { Text("Port (default 8096)") },
-                            placeholder = { Text(serverScheme.defaultPort.toString()) },
+                            placeholder = { Text(ServerUrlHelper.DEFAULT_JELLYFIN_PORT) },
                             singleLine = true,
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier.fillMaxWidth()
                         )
-                        FilterChip(
-                            selected = serverPortInput == ServerUrlHelper.DEFAULT_JELLYFIN_PORT,
-                            onClick = { serverPortInput = ServerUrlHelper.DEFAULT_JELLYFIN_PORT },
-                            label = { Text("8096") }
-                        )
-                        FilterChip(
-                            selected = serverPortInput.isBlank() || serverPortInput == serverScheme.defaultPort.toString(),
-                            onClick = { serverPortInput = "" },
-                            label = { Text("Std (${serverScheme.defaultPort})") }
-                        )
-                    }
 
-                    // Optional reverse-proxy Base Path (TODO #5)
-                    OutlinedTextField(
-                        value = serverBasePathInput,
-                        onValueChange = { serverBasePathInput = it },
-                        label = { Text("Base Path (optional, e.g. /jellyfin for reverse proxy)") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-
-                    if (resolvedUrlPreview.isNotBlank()) {
-                        Text(
-                            text = "URL: $resolvedUrlPreview",
-                            style = MaterialTheme.typography.bodySmall,
-                            fontFamily = FontFamily.Monospace,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
-
-                    OutlinedTextField(
-                        value = usernameInput,
-                        onValueChange = { usernameInput = it },
-                        label = { Text("Username") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
-                        value = passwordInput,
-                        onValueChange = { passwordInput = it },
-                        label = { Text("Password") },
-                        singleLine = true,
-                        visualTransformation = PasswordVisualTransformation(),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-
-                    // Collapsible Proxy & Reverse Proxy Auth section (TODO #5)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "Proxy & Reverse Proxy Auth",
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.Medium
-                        )
-                        TextButton(onClick = { showProxySection = !showProxySection }) {
-                            Text(if (showProxySection) "Hide" else "Configure")
+                        if (resolvedUrlPreview.isNotBlank()) {
+                            Text(
+                                text = "URL: $resolvedUrlPreview",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = MaterialTheme.colorScheme.primary
+                            )
                         }
-                    }
 
-                    if (showProxySection) {
+                        OutlinedTextField(
+                            value = usernameInput,
+                            onValueChange = { usernameInput = it },
+                            label = { Text("Username") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = passwordInput,
+                            onValueChange = { passwordInput = it },
+                            label = { Text("Password") },
+                            singleLine = true,
+                            visualTransformation = PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
                         HorizontalDivider()
+
+                        // Forward Proxy flag (fields hidden until ticked)
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
-                                Text("Enable Forward Proxy", style = MaterialTheme.typography.bodyMedium)
+                                Text("Forward Proxy", style = MaterialTheme.typography.bodyMedium)
                                 Text(
-                                    "Route all Jellyfin requests through an HTTP or HTTPS forward proxy.",
+                                    "Route traffic through an HTTP or HTTPS forward proxy with optional credentials.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -724,139 +705,164 @@ private fun PowerfinScreen() {
                             }
                         }
 
-                        Text(
-                            "Reverse Proxy Auth (Optional)",
-                            style = MaterialTheme.typography.bodySmall,
-                            fontWeight = FontWeight.Medium
-                        )
-                        Text(
-                            "If your reverse proxy uses Basic Auth, Jellyfin auth is automatically sent via X-Emby-Authorization.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        // Reverse Proxy flag (fields hidden until ticked)
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            OutlinedTextField(
-                                value = reverseBasicUserInput,
-                                onValueChange = { reverseBasicUserInput = it },
-                                label = { Text("Basic Auth User") },
-                                singleLine = true,
-                                modifier = Modifier.weight(1f)
-                            )
-                            OutlinedTextField(
-                                value = reverseBasicPassInput,
-                                onValueChange = { reverseBasicPassInput = it },
-                                label = { Text("Basic Auth Pass") },
-                                singleLine = true,
-                                visualTransformation = PasswordVisualTransformation(),
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                                modifier = Modifier.weight(1f)
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Reverse Proxy", style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    "Configure subpath, Basic Auth (sends Jellyfin auth via X-Emby-Authorization), or custom header.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = reverseProxyEnabled,
+                                onCheckedChange = { reverseProxyEnabled = it }
                             )
                         }
+
+                        if (reverseProxyEnabled) {
+                            OutlinedTextField(
+                                value = serverBasePathInput,
+                                onValueChange = { serverBasePathInput = it },
+                                label = { Text("Base Path (optional, e.g. /jellyfin)") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedTextField(
+                                    value = reverseBasicUserInput,
+                                    onValueChange = { reverseBasicUserInput = it },
+                                    label = { Text("Basic Auth User") },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                OutlinedTextField(
+                                    value = reverseBasicPassInput,
+                                    onValueChange = { reverseBasicPassInput = it },
+                                    label = { Text("Basic Auth Pass") },
+                                    singleLine = true,
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedTextField(
+                                    value = reverseHeaderNameInput,
+                                    onValueChange = { reverseHeaderNameInput = it },
+                                    label = { Text("Custom Header Name") },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                OutlinedTextField(
+                                    value = reverseHeaderValueInput,
+                                    onValueChange = { reverseHeaderValueInput = it },
+                                    label = { Text("Header Value") },
+                                    singleLine = true,
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            OutlinedTextField(
-                                value = reverseHeaderNameInput,
-                                onValueChange = { reverseHeaderNameInput = it },
-                                label = { Text("Custom Header Name") },
-                                singleLine = true,
-                                modifier = Modifier.weight(1f)
-                            )
-                            OutlinedTextField(
-                                value = reverseHeaderValueInput,
-                                onValueChange = { reverseHeaderValueInput = it },
-                                label = { Text("Header Value") },
-                                singleLine = true,
-                                visualTransformation = PasswordVisualTransformation(),
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-                        OutlinedButton(
-                            onClick = {
-                                val next = buildDraftConfig(config)
-                                db.saveConfig(next)
-                                notifyProviderChanged()
-                                refreshState()
-                                statusMessage = "Saved connection & proxy settings."
-                                if (next.isConfigured) {
-                                    runPluginCheck(next)
+                            Button(
+                                enabled = !busy && serverHostInput.isNotBlank() && usernameInput.isNotBlank(),
+                                onClick = {
+                                    busy = true
+                                    statusMessage = "Authenticating and checking Powerfin plugin..."
+                                    val draft = buildDraftConfig(config)
+                                    scope.launch {
+                                        val result = withContext(Dispatchers.IO) {
+                                            runCatching {
+                                                val auth = api.authenticate(draft, usernameInput.trim(), passwordInput)
+                                                val next = draft.copy(
+                                                    serverName = auth.serverName,
+                                                    userId = auth.userId,
+                                                    username = usernameInput.trim(),
+                                                    serverPassword = passwordInput,
+                                                    accessToken = auth.accessToken,
+                                                    serverMode = auth.serverMode,
+                                                    pluginVersion = auth.pluginVersion,
+                                                    lastSyncCursor = ""
+                                                )
+                                                db.saveConfig(next)
+                                                LibrarySyncWorker.schedulePeriodic(context)
+                                                val sync = api.syncLibrary(next, forceFull = true) { tracks, replaceAll, deleted ->
+                                                    db.upsertTracksPreservingCache(tracks, replaceAll, deleted)
+                                                }
+                                                val finalDiag = sync.pluginDiagnostic ?: auth.pluginDiagnostic
+                                                db.saveConfig(
+                                                    next.copy(
+                                                        serverMode = if (sync.usedPlugin) ServerMode.POWERFIN_PLUGIN else ServerMode.STANDARD_JELLYFIN,
+                                                        pluginVersion = finalDiag.pluginVersion,
+                                                        lastSyncCursor = sync.newCursor,
+                                                        lastSyncEpochMs = System.currentTimeMillis()
+                                                    )
+                                                )
+                                                if (next.autoCacheAlbumArt) {
+                                                    CoverArtCacheWorker.enqueue(context)
+                                                }
+                                                sync to finalDiag
+                                            }
+                                        }
+                                        busy = false
+                                        notifyProviderChanged(forceRescan = true, cause = "signin_sync")
+                                        refreshState()
+                                        result.fold(
+                                            onSuccess = { (sync, diag) ->
+                                                pluginDiag = diag
+                                                showServerSpoiler = false
+                                                val mode = if (sync.usedPlugin) "Powerfin Plugin" else "Standard Jellyfin API"
+                                                statusMessage = "Synced ${sync.tracksSynced} tracks via $mode."
+                                            },
+                                            onFailure = { err ->
+                                                statusMessage = "Connection failed: ${err.message}"
+                                            }
+                                        )
+                                    }
+                                }
+                            ) {
+                                Text(if (config.isConfigured) "Reconnect & Sync" else "Sign In & Sync")
+                            }
+
+                            if (config.isConfigured) {
+                                OutlinedButton(
+                                    onClick = {
+                                        val next = buildDraftConfig(config)
+                                        db.saveConfig(next)
+                                        notifyProviderChanged()
+                                        refreshState()
+                                        statusMessage = "Saved connection & proxy settings."
+                                        runPluginCheck(next)
+                                    }
+                                ) {
+                                    Text("Save Settings")
                                 }
                             }
-                        ) {
-                            Text("Save Proxy Settings")
                         }
-                        HorizontalDivider()
                     }
 
-                    Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Button(
-                            enabled = !busy && serverHostInput.isNotBlank() && usernameInput.isNotBlank(),
-                            onClick = {
-                                busy = true
-                                statusMessage = "Authenticating and checking Powerfin plugin..."
-                                val draft = buildDraftConfig(config)
-                                scope.launch {
-                                    val result = withContext(Dispatchers.IO) {
-                                        runCatching {
-                                            val auth = api.authenticate(draft, usernameInput.trim(), passwordInput)
-                                            val next = draft.copy(
-                                                serverName = auth.serverName,
-                                                userId = auth.userId,
-                                                username = usernameInput.trim(),
-                                                serverPassword = passwordInput,
-                                                accessToken = auth.accessToken,
-                                                serverMode = auth.serverMode,
-                                                pluginVersion = auth.pluginVersion,
-                                                lastSyncCursor = ""
-                                            )
-                                            db.saveConfig(next)
-                                            LibrarySyncWorker.schedulePeriodic(context)
-                                            val sync = api.syncLibrary(next, forceFull = true) { tracks, replaceAll, deleted ->
-                                                db.upsertTracksPreservingCache(tracks, replaceAll, deleted)
-                                            }
-                                            val finalDiag = sync.pluginDiagnostic ?: auth.pluginDiagnostic
-                                            db.saveConfig(
-                                                next.copy(
-                                                    serverMode = if (sync.usedPlugin) ServerMode.POWERFIN_PLUGIN else ServerMode.STANDARD_JELLYFIN,
-                                                    pluginVersion = finalDiag.pluginVersion,
-                                                    lastSyncCursor = sync.newCursor,
-                                                    lastSyncEpochMs = System.currentTimeMillis()
-                                                )
-                                            )
-                                            if (next.autoCacheAlbumArt) {
-                                                CoverArtCacheWorker.enqueue(context)
-                                            }
-                                            sync to finalDiag
-                                        }
-                                    }
-                                    busy = false
-                                    notifyProviderChanged(forceRescan = true, cause = "signin_sync")
-                                    refreshState()
-                                    result.fold(
-                                        onSuccess = { (sync, diag) ->
-                                            pluginDiag = diag
-                                            val mode = if (sync.usedPlugin) "Powerfin Plugin" else "Standard Jellyfin API"
-                                            statusMessage = "Synced ${sync.tracksSynced} tracks via $mode."
-                                        },
-                                        onFailure = { err ->
-                                            statusMessage = "Connection failed: ${err.message}"
-                                        }
-                                    )
-                                }
-                            }
+                    if (config.isConfigured) {
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Text(if (config.isConfigured) "Reconnect & Sync" else "Sign In & Sync")
-                        }
-
-                        if (config.isConfigured) {
-                            OutlinedButton(
+                            Button(
                                 enabled = !busy,
                                 onClick = {
                                     busy = true
@@ -1137,33 +1143,78 @@ private fun PowerfinScreen() {
                     when (config.cachePolicy) {
                         CachePolicy.FOREVER -> Unit
 
-                        CachePolicy.MAX_SIZE_GB -> {
+                        CachePolicy.MAX_SIZE_MB -> {
                             Text(
-                                text = "Storage Cap: ${gbSliderVal.toInt()} GB (saved: ${config.maxCacheGb} GB)",
+                                text = "Storage Cap: ${mbSliderVal.toInt()} MB (saved: ${config.maxCacheMb} MB · max 32,000 MB)",
                                 style = MaterialTheme.typography.bodySmall
                             )
                             Slider(
-                                value = gbSliderVal,
-                                onValueChange = { gbSliderVal = it },
+                                value = mbSliderVal.coerceIn(50f, AppConfig.MAX_CACHE_MB_LIMIT.toFloat()),
+                                onValueChange = { raw ->
+                                    val snapped = (((raw / 50f).toInt()) * 50).coerceIn(50, AppConfig.MAX_CACHE_MB_LIMIT)
+                                    mbSliderVal = snapped.toFloat()
+                                    maxCacheMbInput = snapped.toString()
+                                },
                                 onValueChangeFinished = {
-                                    val newCapGb = gbSliderVal.toInt().coerceIn(1, 512)
-                                    if (newCapGb != config.maxCacheGb) {
-                                        val candidate = config.copy(maxCacheGb = newCapGb)
+                                    val newCapMb = mbSliderVal.toInt().coerceIn(1, AppConfig.MAX_CACHE_MB_LIMIT)
+                                    if (newCapMb != config.maxCacheMb) {
+                                        val candidate = config.copy(maxCacheMb = newCapMb)
                                         applyConfigWithEvictionGuard(
                                             candidate = candidate,
-                                            actionDescription = "Setting cache size cap to $newCapGb GB",
+                                            actionDescription = "Setting cache size cap to $newCapMb MB",
                                             onApplied = { evicted ->
                                                 statusMessage = if (evicted > 0) {
-                                                    "Cache cap set to $newCapGb GB; cleared $evicted older tracks."
+                                                    "Cache cap set to $newCapMb MB; cleared $evicted older tracks."
                                                 } else {
-                                                    "Cache cap set to $newCapGb GB."
+                                                    "Cache cap set to $newCapMb MB."
                                                 }
                                             }
                                         )
                                     }
                                 },
-                                valueRange = 1f..256f
+                                valueRange = 50f..AppConfig.MAX_CACHE_MB_LIMIT.toFloat()
                             )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedTextField(
+                                    value = maxCacheMbInput,
+                                    onValueChange = { raw ->
+                                        val digits = raw.filter { it.isDigit() }.take(5)
+                                        maxCacheMbInput = digits
+                                        digits.toIntOrNull()?.let { parsed ->
+                                            mbSliderVal = parsed.coerceIn(50, AppConfig.MAX_CACHE_MB_LIMIT).toFloat()
+                                        }
+                                    },
+                                    label = { Text("Size Limit in MB (1–32000)") },
+                                    singleLine = true,
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Button(
+                                    enabled = (maxCacheMbInput.toIntOrNull() ?: 0) in 1..AppConfig.MAX_CACHE_MB_LIMIT,
+                                    onClick = {
+                                        val newCapMb = (maxCacheMbInput.toIntOrNull() ?: config.maxCacheMb)
+                                            .coerceIn(1, AppConfig.MAX_CACHE_MB_LIMIT)
+                                        val candidate = config.copy(maxCacheMb = newCapMb)
+                                        applyConfigWithEvictionGuard(
+                                            candidate = candidate,
+                                            actionDescription = "Setting cache size cap to $newCapMb MB",
+                                            onApplied = { evicted ->
+                                                statusMessage = if (evicted > 0) {
+                                                    "Cache cap set to $newCapMb MB; cleared $evicted older tracks."
+                                                } else {
+                                                    "Cache cap set to $newCapMb MB."
+                                                }
+                                            }
+                                        )
+                                    }
+                                ) {
+                                    Text("Apply")
+                                }
+                            }
                         }
 
                         CachePolicy.LAST_N_TRACKS -> {
@@ -1279,7 +1330,7 @@ private fun PowerfinScreen() {
                                 FullLibraryCacheWorker.enqueue(context, wifiOnly = true)
                                 statusMessage = when (config.cachePolicy) {
                                     CachePolicy.FOREVER -> "Queued full library offline cache on Wi-Fi."
-                                    CachePolicy.MAX_SIZE_GB -> "Queued Wi-Fi caching up to ${config.maxCacheGb} GB cap."
+                                    CachePolicy.MAX_SIZE_MB -> "Queued Wi-Fi caching up to ${config.maxCacheMb} MB cap."
                                     CachePolicy.LAST_N_TRACKS -> "Queued Wi-Fi caching up to ${config.maxCachedTracks} tracks."
                                 }
                             }

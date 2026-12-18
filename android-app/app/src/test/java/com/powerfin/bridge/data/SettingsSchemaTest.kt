@@ -63,7 +63,7 @@ class SettingsSchemaTest {
             serverMode = ServerMode.POWERFIN_PLUGIN,
             pluginVersion = "1.0.4.0",
             cachePolicy = CachePolicy.LAST_N_TRACKS,
-            maxCacheGb = 64,
+            maxCacheMb = 16_000,
             maxCachedTracks = 250,
             playbackStrategy = PlaybackStrategy.DIRECT_STREAM_PLUS_CACHE,
             preferredCodec = "opus",
@@ -77,6 +77,7 @@ class SettingsSchemaTest {
             forwardProxyPort = 8443,
             forwardProxyUsername = "proxyuser",
             forwardProxyPassword = "proxypass-secret",
+            reverseProxyEnabled = true,
             reverseProxyBasicUsername = "rpuser",
             reverseProxyBasicPassword = "rppass-secret",
             reverseProxyHeaderName = "CF-Access-Client-Id",
@@ -114,20 +115,21 @@ class SettingsSchemaTest {
         val sample = AppConfig(
             serverScheme = HttpScheme.HTTPS,
             serverHost = "music.example.com",
-            serverPort = "",
+            serverPort = "443",
             serverBasePath = "/jf",
             userId = "secret-user-id",
             username = "Roman",
             serverPassword = "super-secret-password",
             accessToken = "super-secret-token",
-            cachePolicy = CachePolicy.MAX_SIZE_GB,
-            maxCacheGb = 12,
+            cachePolicy = CachePolicy.MAX_SIZE_MB,
+            maxCacheMb = 12_000,
             forwardProxyEnabled = true,
             forwardProxyScheme = HttpScheme.HTTPS,
             forwardProxyHost = "proxy.example.com",
             forwardProxyPort = 8443,
             forwardProxyUsername = "proxyuser",
             forwardProxyPassword = "super-secret-proxy-pass",
+            reverseProxyEnabled = true,
             reverseProxyBasicUsername = "rpuser",
             reverseProxyBasicPassword = "super-secret-rp-pass",
             reverseProxyHeaderName = "X-Auth",
@@ -146,10 +148,11 @@ class SettingsSchemaTest {
         val imported = SettingsBackupCodec.importFromJson(json, AppConfig())
         assertFalse(imported.includedCredentials)
         assertEquals("music.example.com", imported.config.serverHost)
-        assertEquals("", imported.config.serverPort)
+        assertEquals("443", imported.config.serverPort)
         assertEquals("/jf", imported.config.serverBasePath)
-        assertEquals(CachePolicy.MAX_SIZE_GB, imported.config.cachePolicy)
-        assertEquals(12, imported.config.maxCacheGb)
+        assertTrue(imported.config.reverseProxyEnabled)
+        assertEquals(CachePolicy.MAX_SIZE_MB, imported.config.cachePolicy)
+        assertEquals(12_000, imported.config.maxCacheMb)
         assertEquals(HttpScheme.HTTPS, imported.config.forwardProxyScheme)
         assertEquals("", imported.config.serverPassword)
         assertEquals("", imported.config.accessToken)
@@ -157,6 +160,11 @@ class SettingsSchemaTest {
 
     @Test
     fun serverUrlHelperBuildsAndParsesPortsAndReverseProxyPaths() {
+        // Blank port defaults to 8096 unless otherwise specified
+        assertEquals(
+            "http://192.168.1.50:8096",
+            ServerUrlHelper.buildUrl(HttpScheme.HTTP, "192.168.1.50", "", "")
+        )
         assertEquals(
             "http://192.168.1.50:8096",
             ServerUrlHelper.buildUrl(HttpScheme.HTTP, "192.168.1.50", "8096", "")
@@ -166,14 +174,14 @@ class SettingsSchemaTest {
             ServerUrlHelper.buildUrl(HttpScheme.HTTPS, "music.example.com", "443", "jellyfin")
         )
         assertEquals(
-            "https://music.example.com/jellyfin",
-            ServerUrlHelper.buildUrl(HttpScheme.HTTPS, "music.example.com", "", "/jellyfin/")
+            "http://music.example.com/jellyfin",
+            ServerUrlHelper.buildUrl(HttpScheme.HTTP, "music.example.com", "80", "/jellyfin/")
         )
 
         val parsedReverseProxy = ServerUrlHelper.parseInput("https://music.example.com/jellyfin")
         assertEquals(HttpScheme.HTTPS, parsedReverseProxy.scheme)
         assertEquals("music.example.com", parsedReverseProxy.host)
-        assertEquals("", parsedReverseProxy.port)
+        assertEquals("443", parsedReverseProxy.port)
         assertEquals("/jellyfin", parsedReverseProxy.basePath)
 
         val parsedLocal = ServerUrlHelper.parseInput("http://localhost:8096")
@@ -185,5 +193,16 @@ class SettingsSchemaTest {
         val parsedBareHost = ServerUrlHelper.parseInput("192.168.1.50")
         assertEquals("192.168.1.50", parsedBareHost.host)
         assertEquals("8096", parsedBareHost.port)
+
+        // Reverse proxy basePath is only applied to AppConfig.serverUrl when reverseProxyEnabled is true
+        val disabledRp = AppConfig(
+            serverScheme = HttpScheme.HTTPS,
+            serverHost = "music.example.com",
+            serverPort = "443",
+            serverBasePath = "/jellyfin",
+            reverseProxyEnabled = false
+        )
+        assertEquals("https://music.example.com", disabledRp.serverUrl)
+        assertEquals("https://music.example.com/jellyfin", disabledRp.copy(reverseProxyEnabled = true).serverUrl)
     }
 }
