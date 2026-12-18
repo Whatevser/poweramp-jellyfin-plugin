@@ -80,10 +80,15 @@ jobs:
           gradle-version: '8.11.1'
 
       - name: Decode Optional Release Keystore
-        if: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
-          echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 -d > "${{ runner.temp }}/release.keystore"
-          echo "ANDROID_KEYSTORE_PATH=${{ runner.temp }}/release.keystore" >> "$GITHUB_ENV"
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > "${{ runner.temp }}/release.keystore"
+            echo "ANDROID_KEYSTORE_PATH=${{ runner.temp }}/release.keystore" >> "$GITHUB_ENV"
+          else
+            echo "::warning::ANDROID_KEYSTORE_BASE64 secret not set; release APK will be unsigned."
+          fi
 
       - name: Build Debug & Release APKs
         working-directory: android-app
@@ -91,8 +96,23 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_VERSION_CODE: ${{ github.run_number }}
         run: |
+          if [[ "${GITHUB_REF_NAME}" == v* ]]; then
+            export ANDROID_VERSION_NAME="${GITHUB_REF_NAME#v}"
+          else
+            export ANDROID_VERSION_NAME="1.0.0+${GITHUB_RUN_NUMBER}"
+          fi
           gradle assembleDebug assembleRelease --no-daemon
+
+      - name: Verify Signed Release APK
+        if: env.ANDROID_KEYSTORE_PATH != ''
+        working-directory: android-app
+        run: |
+          APK_PATH="app/build/outputs/apk/release/app-release.apk"
+          test -f "$APK_PATH"
+          APKSIGNER=$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -name apksigner | sort -V | tail -n 1)
+          "$APKSIGNER" verify --verbose --print-certs "$APK_PATH"
 
       - name: Upload Sideloadable Debug APK
         uses: actions/upload-artifact@v4

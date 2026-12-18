@@ -12,8 +12,8 @@ android {
         applicationId = "com.powerfin.bridge"
         minSdk = 31 // Android 12+
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = System.getenv("ANDROID_VERSION_CODE")?.toIntOrNull() ?: 1
+        versionName = System.getenv("ANDROID_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.0.0"
 
         vectorDrawables {
             useSupportLibrary = true
