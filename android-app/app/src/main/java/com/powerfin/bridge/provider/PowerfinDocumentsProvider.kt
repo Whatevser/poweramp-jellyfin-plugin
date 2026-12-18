@@ -458,7 +458,7 @@ class PowerfinDocumentsProvider : DocumentsProvider() {
         val displayFileName = PowerfinCanonicalPaths.displayFileNameFor(track)
 
         var resolvedLyrics: String? = null
-        if (includeLyrics && (track.hasLyrics || !track.lyrics.isNullOrBlank())) {
+        if (includeLyrics) {
             resolvedLyrics = track.lyrics ?: if (cacheManager.isNetworkAvailable() && config.isConfigured) {
                 api.fetchLyrics(config, track.id)?.also { db.updateTrackLyrics(track.id, it) }
             } else {
@@ -466,6 +466,7 @@ class PowerfinDocumentsProvider : DocumentsProvider() {
             }
         }
         val lyricsAreSynced = resolvedLyrics != null && SYNCED_LRC_REGEX.containsMatchIn(resolvedLyrics)
+        val projectionRequestsSynced = cols.contains(PowerampTrackProviderConsts.COLUMN_TRACK_LYRICS_SYNCED)
 
         val row = cursor.newRow()
         for (col in cols) {
@@ -500,7 +501,7 @@ class PowerfinDocumentsProvider : DocumentsProvider() {
                     row.add(ByteArray(0))
                 }
                 PowerampTrackProviderConsts.COLUMN_TRACK_LYRICS -> row.add(
-                    if (includeLyrics && !lyricsAreSynced) resolvedLyrics else null
+                    if (includeLyrics && (!lyricsAreSynced || !projectionRequestsSynced)) resolvedLyrics else null
                 )
                 PowerampTrackProviderConsts.COLUMN_TRACK_LYRICS_SYNCED -> row.add(
                     if (includeLyrics && lyricsAreSynced) resolvedLyrics else null

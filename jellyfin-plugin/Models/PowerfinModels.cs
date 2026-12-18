@@ -3,7 +3,7 @@ namespace Jellyfin.Plugin.Powerfin.Models;
 public sealed class PowerfinPingResponse
 {
     public string Plugin { get; set; } = "Powerfin";
-    public string Version { get; set; } = "1.1.1.0";
+    public string Version { get; set; } = "1.1.4.0";
     public string[] Capabilities { get; set; } =
     [
         "delta-sync",

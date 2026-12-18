@@ -54,7 +54,7 @@ public sealed class PowerfinController : ControllerBase
 
         return Ok(new PowerfinPingResponse
         {
-            Version = Plugin.Instance?.Version.ToString() ?? "1.1.1.0",
+            Version = Plugin.Instance?.Version.ToString() ?? "1.1.4.0",
             Capabilities = caps,
             TranscodeCacheEnabled = transcodeEnabled,
             DefaultTranscodeCodec = cfg?.DefaultTranscodeCodec ?? "opus",

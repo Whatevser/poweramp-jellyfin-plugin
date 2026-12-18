@@ -27,6 +27,7 @@ import java.net.Socket
 import java.net.SocketAddress
 import java.net.URLEncoder
 import java.time.Instant
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import javax.net.SocketFactory
 import javax.net.ssl.SNIHostName
@@ -129,7 +130,7 @@ class JellyfinApiClient {
 
     fun buildJellyfinAuthValue(deviceId: String, accessToken: String? = null): String {
         val safeDevice = (Build.MODEL ?: "Android").replace("\"", "").ifBlank { "Android" }
-        val base = """MediaBrowser Client="Powerfin", Device="$safeDevice", DeviceId="$deviceId", Version="1.1.3""""
+        val base = """MediaBrowser Client="Powerfin", Device="$safeDevice", DeviceId="$deviceId", Version="1.1.4""""
         return if (!accessToken.isNullOrBlank()) """$base, Token="$accessToken"""" else base
     }
 
@@ -827,29 +828,33 @@ class JellyfinApiClient {
         }
     }
 
-    private fun convertJellyfinLyricsJsonToLrc(json: JSONObject): String? {
-        val lyricsArr = json.optJSONArray("Lyrics") ?: return null
-        if (lyricsArr.length() == 0) return null
-        val sb = StringBuilder()
-        for (i in 0 until lyricsArr.length()) {
-            val line = lyricsArr.getJSONObject(i)
-            val text = line.optString("Text", "")
-            val startTicks = line.optLong("Start", -1L)
-            if (startTicks >= 0L) {
-                val totalMs = startTicks / 10_000L
-                val minutes = totalMs / 60_000L
-                val seconds = (totalMs % 60_000L) / 1000L
-                val centis = (totalMs % 1000L) / 10L
-                sb.append(String.format("[%02d:%02d.%02d]%s\n", minutes, seconds, centis, text))
-            } else {
-                sb.append(text).append('\n')
-            }
-        }
-        return sb.toString().trim().takeIf { it.isNotBlank() }
-    }
-
     companion object {
         private const val POWERFIN_PLUGIN_GUID_COMPACT = "d8f62a4b9c314e72b1a85e2c9f01a742"
+
+        internal fun convertJellyfinLyricsJsonToLrc(json: JSONObject): String? {
+            val lyricsArr = json.optJSONArrayAny("Lyrics", "lyrics") ?: return null
+            if (lyricsArr.length() == 0) return null
+            val sb = StringBuilder()
+            for (i in 0 until lyricsArr.length()) {
+                val line = lyricsArr.optJSONObject(i) ?: continue
+                val text = when {
+                    line.has("Text") && !line.isNull("Text") -> line.optString("Text", "")
+                    line.has("text") && !line.isNull("text") -> line.optString("text", "")
+                    else -> ""
+                }
+                val startTicks = line.optLongAny("Start", "start", defaultValue = -1L)
+                if (startTicks >= 0L) {
+                    val totalMs = startTicks / 10_000L
+                    val minutes = totalMs / 60_000L
+                    val seconds = (totalMs % 60_000L) / 1000L
+                    val centis = (totalMs % 1000L) / 10L
+                    sb.append(String.format(Locale.US, "[%02d:%02d.%02d]%s\n", minutes, seconds, centis, text))
+                } else {
+                    sb.append(text).append('\n')
+                }
+            }
+            return sb.toString().trim().takeIf { it.isNotBlank() }
+        }
 
         internal data class ParsedPluginSync(
             val isFull: Boolean,

@@ -222,4 +222,36 @@ class JellyfinPluginJsonParsingTest {
         assertEquals("identity", req.header("Accept-Encoding"))
         assertEquals("bytes=0-", req.header("Range"))
     }
+
+    @Test
+    fun convertsSyncedAndUnsyncedJellyfinLyricsToLrcAndPlainText() {
+        val syncedRaw = """
+            {
+              "Lyrics": [
+                {"Text": "Line One", "Start": 200000, "Cues": []},
+                {"Text": "Line Two", "Start": 15500000, "Cues": []},
+                {"Text": "Line Three", "Start": 634600000, "Cues": []}
+              ]
+            }
+        """.trimIndent()
+        val synced = JellyfinApiClient.convertJellyfinLyricsJsonToLrc(JSONObject(syncedRaw))
+        assertEquals(
+            "[00:00.02]Line One\n[00:01.55]Line Two\n[01:03.46]Line Three",
+            synced
+        )
+
+        val plainRaw = """
+            {
+              "Lyrics": [
+                {"Text": "[Verse 1]"},
+                {"Text": ""},
+                {"Text": "Plain embedded line"}
+              ]
+            }
+        """.trimIndent()
+        val plain = JellyfinApiClient.convertJellyfinLyricsJsonToLrc(JSONObject(plainRaw))
+        assertEquals("[Verse 1]\n\nPlain embedded line", plain)
+
+        assertNull(JellyfinApiClient.convertJellyfinLyricsJsonToLrc(JSONObject("""{"Lyrics":[]}""")))
+    }
 }

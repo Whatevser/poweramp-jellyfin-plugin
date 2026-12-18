@@ -83,6 +83,10 @@ class PowerfinDatabase private constructor(context: Context) :
         if (oldVersion < 3) {
             runCatching { db.execSQL("ALTER TABLE tracks ADD COLUMN cached_codec TEXT NOT NULL DEFAULT ''") }
         }
+        if (oldVersion < 4) {
+            // Reset delta cursor once so the next sync refreshes embedded has_lyrics flags across existing tracks.
+            runCatching { db.execSQL("DELETE FROM settings WHERE key = 'last_sync_cursor'") }
+        }
     }
 
     // --- Settings (driven exclusively by SettingsSchema.entries) ---
@@ -226,7 +230,7 @@ class PowerfinDatabase private constructor(context: Context) :
                 """
                 SELECT id, is_cached, cached_path, cached_size, cached_codec, lyrics, last_accessed_ms,
                        title, artist, album_artist, album, album_id, track_number, disc_number,
-                       duration_ms, size_bytes, is_favorite, modified_ms
+                       duration_ms, size_bytes, is_favorite, has_lyrics, modified_ms
                 FROM tracks
                 """.trimIndent(),
                 null
@@ -244,7 +248,8 @@ class PowerfinDatabase private constructor(context: Context) :
                         durationMs = c.getLong(14),
                         sizeBytes = c.getLong(15),
                         isFavorite = c.getInt(16) == 1,
-                        modifiedMs = c.getLong(17)
+                        hasLyrics = c.getInt(17) == 1,
+                        modifiedMs = c.getLong(18)
                     )
                     existing[id] = ExistingTrackSnapshot(
                         isCached = c.getInt(1) == 1,
@@ -285,6 +290,7 @@ class PowerfinDatabase private constructor(context: Context) :
                     durationMs = t.durationMs,
                     sizeBytes = t.sizeBytes,
                     isFavorite = t.isFavorite,
+                    hasLyrics = t.hasLyrics || !prev?.lyrics.isNullOrBlank(),
                     modifiedMs = t.modifiedMs
                 )
                 if (prev == null) {
@@ -313,7 +319,7 @@ class PowerfinDatabase private constructor(context: Context) :
                 cv.put("is_favorite", if (t.isFavorite) 1 else 0)
                 cv.put("play_count", t.playCount)
                 cv.put("has_cover", if (t.hasCover) 1 else 0)
-                cv.put("has_lyrics", if (t.hasLyrics) 1 else 0)
+                cv.put("has_lyrics", if (t.hasLyrics || !prev?.lyrics.isNullOrBlank()) 1 else 0)
                 val lyricsVal = t.lyrics ?: prev?.lyrics
                 if (lyricsVal != null) cv.put("lyrics", lyricsVal) else cv.putNull("lyrics")
                 cv.put("modified_ms", t.modifiedMs)
@@ -351,8 +357,9 @@ class PowerfinDatabase private constructor(context: Context) :
         durationMs: Long,
         sizeBytes: Long,
         isFavorite: Boolean,
+        hasLyrics: Boolean,
         modifiedMs: Long
-    ): String = "$title|$artist|$albumArtist|$album|$albumId|$trackNumber|$discNumber|$durationMs|$sizeBytes|$isFavorite|$modifiedMs"
+    ): String = "$title|$artist|$albumArtist|$album|$albumId|$trackNumber|$discNumber|$durationMs|$sizeBytes|$isFavorite|$hasLyrics|$modifiedMs"
 
     fun getTrackById(id: String): TrackEntity? {
         readableDatabase.rawQuery("SELECT * FROM tracks WHERE id = ? LIMIT 1", arrayOf(id)).use { c ->
@@ -619,7 +626,7 @@ class PowerfinDatabase private constructor(context: Context) :
 
     companion object {
         private const val DB_NAME = "powerfin_catalog.db"
-        private const val DB_VERSION = 3
+        private const val DB_VERSION = 4
         private const val KEY_CACHE_STATE_MODIFIED_MS = "runtime_cache_state_modified_ms"
 
         @Volatile

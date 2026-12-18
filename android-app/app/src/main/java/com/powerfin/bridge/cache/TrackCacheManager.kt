@@ -382,8 +382,13 @@ class TrackCacheManager(private val context: Context) {
                 db.markTrackCached(track.id, finalFile.absolutePath, finalFile.length(), cachedCodec)
                 enforceCacheCapIfEnabled(config)
 
-                // Always cache album/track cover alongside the audio file
+                // Always cache album/track cover and embedded lyrics alongside the audio file
                 runCatching { getCoverFileForTrack(config, track, allowNetwork = true) }
+                if (track.hasLyrics && track.lyrics.isNullOrBlank()) {
+                    runCatching {
+                        api.fetchLyrics(config, track.id)?.let { db.updateTrackLyrics(track.id, it) }
+                    }
+                }
                 PowerampScannerHelper.notifyCacheChanged(appContext, forceRescan = false, cause = "track_downloaded")
                 true
             } catch (_: Exception) {
@@ -458,6 +463,11 @@ class TrackCacheManager(private val context: Context) {
                 enforceCacheCapIfEnabled(db.loadConfig())
                 backgroundExecutor.execute {
                     runCatching { getCoverFileForTrack(config, track, allowNetwork = true) }
+                    if (track.hasLyrics && track.lyrics.isNullOrBlank()) {
+                        runCatching {
+                            api.fetchLyrics(config, track.id)?.let { db.updateTrackLyrics(track.id, it) }
+                        }
+                    }
                 }
                 PowerampScannerHelper.notifyCacheChanged(appContext, forceRescan = false, cause = "track_stream_cached")
                 true

@@ -162,8 +162,10 @@ public sealed class PowerfinIndexService
             ?? "Unknown Artist";
         var albumArtist = audio.AlbumArtists.FirstOrDefault() ?? primaryArtist;
 
-        var hasSidecarLrc = !string.IsNullOrWhiteSpace(path)
-            && File.Exists(Path.ChangeExtension(path, ".lrc"));
+        var hasLyrics = audio.HasLyrics == true
+            || audio.LyricFiles.Count > 0
+            || audio.GetMediaStreams().Any(s => s.Type == MediaStreamType.Lyric)
+            || (!string.IsNullOrWhiteSpace(path) && File.Exists(Path.ChangeExtension(path, ".lrc")));
 
         return new PowerfinTrackDto
         {
@@ -188,7 +190,7 @@ public sealed class PowerfinIndexService
             HasCover = audio.HasImage(ImageType.Primary)
                 || albumEntity?.HasImage(ImageType.Primary) == true
                 || (albumId != Guid.Empty && _libraryManager.GetItemById(albumId)?.HasImage(ImageType.Primary) == true),
-            HasLyrics = hasSidecarLrc,
+            HasLyrics = hasLyrics,
             ModifiedEpochMs = new DateTimeOffset(effectiveModifiedUtc).ToUnixTimeMilliseconds()
         };
     }
