@@ -88,16 +88,35 @@ class PowerampTrackProviderConstsTest {
     }
 
     @Test
-    fun localProxyDetectsFullStreamsAndResolvesCachedFileMimeTypes() {
-        // Live chunked HTTP 200 and full HTTP 200 should cache locally
-        assertTrue(LocalCachedAudioServer.isFullStreamFromByteZero(200, null, -1L))
-        assertTrue(LocalCachedAudioServer.isFullStreamFromByteZero(200, null, 4_700_000L))
-        // Open-ended Range: bytes=0- resulting in full 206 should cache locally
-        assertTrue(LocalCachedAudioServer.isFullStreamFromByteZero(206, "bytes 0-999/1000", 1000L))
-        // Mid-song seek or partial slice must NOT pollute local cache
-        assertFalse(LocalCachedAudioServer.isFullStreamFromByteZero(206, "bytes 500-999/1000", 500L))
-        assertFalse(LocalCachedAudioServer.isFullStreamFromByteZero(206, "bytes 0-499/1000", 500L))
-        assertFalse(LocalCachedAudioServer.isFullStreamFromByteZero(206, null, 500L))
+    fun localProxyParsesByteRangesAndResolvesCachedFileMimeTypes() {
+        val full = LocalCachedAudioServer.parseByteRange(null, 1000L)!!
+        assertEquals(0L, full.start)
+        assertEquals(999L, full.end)
+        assertFalse(full.isPartial)
+        assertEquals(1000L, full.contentLength)
+
+        val openFromZero = LocalCachedAudioServer.parseByteRange("bytes=0-", 1000L)!!
+        assertEquals(0L, openFromZero.start)
+        assertEquals(999L, openFromZero.end)
+        assertTrue(openFromZero.isPartial)
+
+        val midSeek = LocalCachedAudioServer.parseByteRange("bytes=500-", 1000L)!!
+        assertEquals(500L, midSeek.start)
+        assertEquals(999L, midSeek.end)
+        assertEquals(500L, midSeek.contentLength)
+
+        val bounded = LocalCachedAudioServer.parseByteRange("bytes=100-199", 1000L)!!
+        assertEquals(100L, bounded.start)
+        assertEquals(199L, bounded.end)
+        assertEquals(100L, bounded.contentLength)
+
+        val suffix = LocalCachedAudioServer.parseByteRange("bytes=-250", 1000L)!!
+        assertEquals(750L, suffix.start)
+        assertEquals(999L, suffix.end)
+        assertEquals(250L, suffix.contentLength)
+
+        assertEquals(null, LocalCachedAudioServer.parseByteRange("bytes=1000-", 1000L))
+        assertEquals(null, LocalCachedAudioServer.parseByteRange("bytes=600-500", 1000L))
 
         // Cached transcoded files must report their actual container MIME type, not original track MIME
         assertEquals("audio/ogg", TrackCacheManager.resolveMimeTypeForFile(File("abc.opus"), "audio/mpeg"))

@@ -14,16 +14,16 @@
                     </div>
                     <p class="fieldDescription">
                         Enhances the Powerfin Android Track Provider add-on with sub-second delta sync
-                        and live-streamed, server-cached Opus/AAC/MP3 transcoding with full HTTP byte-range seeking.
+                        and fast server-cached Opus/AAC/MP3 transcoding with exact HTTP byte-range seeking.
                     </p>
 
                     <div class="checkboxContainer checkboxContainer-withDescription">
                         <label class="emby-checkbox-label">
                             <input id="EnableTranscodeCache" type="checkbox" is="emby-checkbox" />
-                            <span>Enable Live Streaming &amp; Transcode Cache</span>
+                            <span>Enable Deterministic Transcode Cache</span>
                         </label>
                         <div class="fieldDescription">
-                            Live-streams Opus/AAC/MP3 transcodes immediately on first play while caching them once on disk for instant HTTP Range seeking on replays.
+                            Transcodes and caches Opus/AAC/MP3 twins once on disk with exact Content-Length, full tags, and instant HTTP 206 seeking from second 0.
                         </div>
                     </div>
 

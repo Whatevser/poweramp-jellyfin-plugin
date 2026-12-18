@@ -6,7 +6,6 @@ using MediaBrowser.Controller.Entities.Audio;
 using MediaBrowser.Controller.Library;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
-using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Mvc;
 
 namespace Jellyfin.Plugin.Powerfin.Api;
@@ -15,7 +14,7 @@ namespace Jellyfin.Plugin.Powerfin.Api;
 /// Authenticated Powerfin API endpoints hosted directly inside Jellyfin 12.x:
 ///  - GET /Powerfin/ping             (plugin health & capability discovery)
 ///  - GET /Powerfin/sync             (sub-second full/delta music catalog sync)
-///  - GET /Powerfin/audio/{itemId}   (live-streamed + server-cached Opus/AAC/MP3 transcoding & byte-range originals)
+///  - GET /Powerfin/audio/{itemId}   (deterministic server-cached Opus/AAC/MP3 transcoding & byte-range originals)
 /// </summary>
 [ApiController]
 [Route("Powerfin")]
@@ -49,12 +48,12 @@ public sealed class PowerfinController : ControllerBase
         var cfg = Plugin.Instance?.Configuration;
         bool transcodeEnabled = cfg?.EnableTranscodeCache ?? true;
         var caps = transcodeEnabled
-            ? new[] { "delta-sync", "range-audio", "transcode-cache", "live-transcode" }
+            ? new[] { "delta-sync", "range-audio", "transcode-cache" }
             : new[] { "delta-sync", "range-audio" };
 
         return Ok(new PowerfinPingResponse
         {
-            Version = Plugin.Instance?.Version.ToString() ?? "1.1.4.0",
+            Version = Plugin.Instance?.Version.ToString() ?? "1.1.5.0",
             Capabilities = caps,
             TranscodeCacheEnabled = transcodeEnabled,
             DefaultTranscodeCodec = cfg?.DefaultTranscodeCodec ?? "opus",
@@ -87,12 +86,8 @@ public sealed class PowerfinController : ControllerBase
     }
 
     /// <summary>
-    /// Serves original or transcoded audio:
-    /// - Original or already-cached transcode: exact Content-Length + HTTP 206 byte ranges.
-    /// - Cold transcode (initial open / no Range / Range: bytes=0-): live-streams chunks immediately
-    ///   (with X-Accel-Buffering: no for reverse proxies) while populating the server cache in parallel.
-    /// - Mid-song byte range during an active cold transcode (or wait=1): waits briefly for the shared
-    ///   transcode job to finish, then serves exact HTTP 206 Partial Content.
+    /// Serves original or deterministically cached transcoded audio with guaranteed exact
+    /// Content-Length, Accept-Ranges: bytes, and HTTP 206 Partial Content seeking from second 0.
     /// </summary>
     [HttpGet("audio/{itemId:guid}")]
     [ProducesResponseType(StatusCodes.Status200OK)]
@@ -102,7 +97,6 @@ public sealed class PowerfinController : ControllerBase
         [FromRoute] Guid itemId,
         [FromQuery] string? codec = "original",
         [FromQuery] int? bitrate = null,
-        [FromQuery] bool? wait = null,
         CancellationToken cancellationToken = default)
     {
         if (!TryGetAuthenticatedUserId(out var userId))
@@ -135,76 +129,18 @@ public sealed class PowerfinController : ControllerBase
         if (wantTranscode)
         {
             int targetBitrate = bitrate ?? cfg?.DefaultTranscodeBitrateKbps ?? 192;
+            var transcoded = await _transcodeService.GetOrCreateTranscodeAsync(
+                audio.Id,
+                sourcePath,
+                codec!,
+                targetBitrate,
+                cancellationToken).ConfigureAwait(false);
 
-            // Fast path: already cached on disk -> exact Content-Length & HTTP 206 seeking.
-            var cached = _transcodeService.TryGetCachedTranscode(audio.Id, codec!, targetBitrate);
-            if (cached is not null)
+            if (transcoded is not null)
             {
                 Response.Headers.CacheControl = "private, max-age=31536000, immutable";
                 Response.Headers["X-Powerfin-Stream"] = "cached";
-                return PhysicalFile(cached.Value.FilePath, cached.Value.MimeType, enableRangeProcessing: true);
-            }
-
-            var session = _transcodeService.GetOrStartLiveTranscode(audio.Id, sourcePath, codec!, targetBitrate);
-            if (session is null)
-            {
-                cached = _transcodeService.TryGetCachedTranscode(audio.Id, codec!, targetBitrate);
-                if (cached is not null)
-                {
-                    Response.Headers.CacheControl = "private, max-age=31536000, immutable";
-                    Response.Headers["X-Powerfin-Stream"] = "cached";
-                    return PhysicalFile(cached.Value.FilePath, cached.Value.MimeType, enableRangeProcessing: true);
-                }
-            }
-            else
-            {
-                bool requiresSeekableFile = wait == true || RequiresSeekableRange(Request.Headers.Range.ToString());
-                if (requiresSeekableFile)
-                {
-                    bool ready = await session.WaitForCacheReadyAsync(cancellationToken).ConfigureAwait(false);
-                    if (ready)
-                    {
-                        cached = _transcodeService.TryGetCachedTranscode(audio.Id, codec!, targetBitrate);
-                        if (cached is not null)
-                        {
-                            Response.Headers.CacheControl = "private, max-age=31536000, immutable";
-                            Response.Headers["X-Powerfin-Stream"] = "cached";
-                            return PhysicalFile(cached.Value.FilePath, cached.Value.MimeType, enableRangeProcessing: true);
-                        }
-                    }
-                }
-                else
-                {
-                    session.AcquireReader();
-                    try
-                    {
-                        bool hasBytes = await session.WaitForFirstBytesAsync(cancellationToken).ConfigureAwait(false);
-                        if (hasBytes)
-                        {
-                            // Disable ASP.NET Core and reverse-proxy (nginx/Caddy) buffering so
-                            // live audio frames reach mobile clients immediately.
-                            HttpContext.Features.Get<IHttpResponseBodyFeature>()?.DisableBuffering();
-                            Response.StatusCode = StatusCodes.Status200OK;
-                            Response.ContentType = session.MimeType;
-                            Response.Headers["Accept-Ranges"] = "none";
-                            Response.Headers["X-Accel-Buffering"] = "no";
-                            Response.Headers.CacheControl = "no-cache, no-transform";
-                            Response.Headers["X-Powerfin-Stream"] = "live";
-
-                            await session.CopyLiveStreamToAsync(Response.Body, cancellationToken).ConfigureAwait(false);
-                            return new EmptyResult();
-                        }
-                    }
-                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                    {
-                        // Client closed early (e.g. track skip); shared producer finishes caching cleanly.
-                        return new EmptyResult();
-                    }
-                    finally
-                    {
-                        session.ReleaseReader();
-                    }
-                }
+                return PhysicalFile(transcoded.Value.FilePath, transcoded.Value.MimeType, enableRangeProcessing: true);
             }
         }
 
@@ -213,27 +149,6 @@ public sealed class PowerfinController : ControllerBase
         Response.Headers.CacheControl = "private, max-age=86400";
         Response.Headers["X-Powerfin-Stream"] = "original";
         return PhysicalFile(sourcePath, mimeType, enableRangeProcessing: true);
-    }
-
-    /// <summary>
-    /// Returns true only when the client explicitly requested a non-zero offset, suffix range,
-    /// or finite slice (e.g. seek request). Empty Range or open-ended "bytes=0-" (sent by FFmpeg/Poweramp
-    /// on fresh stream opens) returns false so live streaming starts immediately.
-    /// </summary>
-    private static bool RequiresSeekableRange(string? rangeHeader)
-    {
-        if (string.IsNullOrWhiteSpace(rangeHeader))
-        {
-            return false;
-        }
-
-        if (!rangeHeader.StartsWith("bytes=", StringComparison.OrdinalIgnoreCase))
-        {
-            return false;
-        }
-
-        var spec = rangeHeader.Substring("bytes=".Length).Split(',')[0].Trim();
-        return !string.Equals(spec, "0-", StringComparison.Ordinal);
     }
 
     private bool TryGetAuthenticatedUserId(out Guid userId)

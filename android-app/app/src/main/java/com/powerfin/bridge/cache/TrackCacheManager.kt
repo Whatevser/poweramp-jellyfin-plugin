@@ -439,18 +439,18 @@ class TrackCacheManager(private val context: Context) {
         partFile: File,
         upstreamMimeType: String? = null,
         cachedCodec: String = ""
-    ): Boolean {
+    ): File? {
         if (!partFile.exists() || partFile.length() <= 0L) {
             runCatching { partFile.delete() }
-            return false
+            return null
         }
 
         val lock = downloadLocks.computeIfAbsent(track.id) { Any() }
         return synchronized(lock) {
             try {
-                if (getCachedAudioFile(track) != null) {
+                getCachedAudioFile(track)?.let { existing ->
                     runCatching { partFile.delete() }
-                    return@synchronized true
+                    return@synchronized existing
                 }
                 val ext = resolveCacheExtension(config, track, upstreamMimeType)
                 val finalFile = File(audioCacheDir, "${track.id}.$ext")
@@ -470,10 +470,10 @@ class TrackCacheManager(private val context: Context) {
                     }
                 }
                 PowerampScannerHelper.notifyCacheChanged(appContext, forceRescan = false, cause = "track_stream_cached")
-                true
+                finalFile
             } catch (_: Exception) {
                 runCatching { partFile.delete() }
-                false
+                null
             } finally {
                 downloadLocks.remove(track.id)
             }
