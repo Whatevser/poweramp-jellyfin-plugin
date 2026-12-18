@@ -200,25 +200,38 @@ class TrackCacheManager(private val context: Context) {
 
     /**
      * Prefetches lightweight deduplicated album covers for the synced catalog (never downloads MP3s).
+     * Reports `(processed, total, newlyCached)` via [onProgress].
      * Returns the number of covers newly downloaded.
      */
-    fun prefetchAllAlbumCovers(shouldStop: () -> Boolean = { false }): Int {
+    fun prefetchAllAlbumCovers(
+        shouldStop: () -> Boolean = { false },
+        onProgress: (processed: Int, total: Int, newlyCached: Int) -> Unit = { _, _, _ -> }
+    ): Int {
         val config = db.loadConfig()
         if (!config.isConfigured || !isNetworkAvailable()) return 0
 
         val albums = db.getAlbumsForCoverPrefetch()
+        val total = albums.size
+        var processed = 0
         var newlyCached = 0
+        onProgress(0, total, 0)
+
         for ((albumId, fallbackTrackId) in albums) {
             if (shouldStop()) break
-            if (hasLocalCover(albumId, fallbackTrackId)) continue
-            val fetched = getCoverFileForAlbum(
-                config = config,
-                albumId = albumId,
-                fallbackTrackId = fallbackTrackId,
-                allowNetwork = true
-            )
-            if (fetched != null) {
-                newlyCached++
+            if (!hasLocalCover(albumId, fallbackTrackId)) {
+                val fetched = getCoverFileForAlbum(
+                    config = config,
+                    albumId = albumId,
+                    fallbackTrackId = fallbackTrackId,
+                    allowNetwork = true
+                )
+                if (fetched != null) {
+                    newlyCached++
+                }
+            }
+            processed++
+            if (processed == total || processed % 3 == 0) {
+                onProgress(processed, total, newlyCached)
             }
         }
         return newlyCached

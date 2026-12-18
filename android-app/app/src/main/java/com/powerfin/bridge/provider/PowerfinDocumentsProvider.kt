@@ -95,11 +95,11 @@ class PowerfinDocumentsProvider : DocumentsProvider() {
                 )
                 documentId == DOC_ARTISTS -> addDirectoryRow(
                     cursor, cols, DOC_ARTISTS, "Artists",
-                    hasSubdirs = true, hasThumb = false, lastModifiedMs = catalogTs
+                    hasSubdirs = true, hasThumb = false, lastModifiedMs = cacheTs
                 )
                 documentId == DOC_ALBUMS -> addDirectoryRow(
                     cursor, cols, DOC_ALBUMS, "Albums",
-                    hasSubdirs = true, hasThumb = false, lastModifiedMs = catalogTs
+                    hasSubdirs = true, hasThumb = false, lastModifiedMs = cacheTs
                 )
                 documentId == DOC_CACHED -> addDirectoryRow(
                     cursor, cols, DOC_CACHED, "Cached Offline",
@@ -107,25 +107,27 @@ class PowerfinDocumentsProvider : DocumentsProvider() {
                 )
                 documentId == DOC_FAVORITES -> addDirectoryRow(
                     cursor, cols, DOC_FAVORITES, "Favorites",
-                    hasSubdirs = false, hasThumb = false, lastModifiedMs = catalogTs
+                    hasSubdirs = false, hasThumb = false, lastModifiedMs = cacheTs
                 )
                 documentId == DOC_CACHED_PLAYLIST -> addPlaylistRow(
                     cursor, cols, DOC_CACHED_PLAYLIST, CACHED_PLAYLIST_DISPLAY_NAME, cacheTs
                 )
                 documentId.startsWith(PREFIX_ARTIST) -> {
                     val artist = Uri.decode(documentId.removePrefix(PREFIX_ARTIST))
+                    val artistTs = maxOf(db.getArtistLastModifiedMs(artist), catalogTs)
                     addDirectoryRow(
                         cursor, cols, documentId, artist,
-                        hasSubdirs = true, hasThumb = false, lastModifiedMs = catalogTs
+                        hasSubdirs = true, hasThumb = false, lastModifiedMs = artistTs
                     )
                 }
                 documentId.startsWith(PREFIX_ALBUM) -> {
                     val albumId = documentId.removePrefix(PREFIX_ALBUM)
                     val firstTrack = db.getTracksInAlbum(albumId).firstOrNull()
                     val hasThumb = firstTrack?.hasCover == true || cacheManager.hasLocalCover(albumId, firstTrack?.id)
+                    val albumTs = maxOf(db.getAlbumLastModifiedMs(albumId), catalogTs)
                     addDirectoryRow(
                         cursor, cols, documentId, firstTrack?.album ?: "Album",
-                        hasSubdirs = false, hasThumb = hasThumb, lastModifiedMs = catalogTs
+                        hasSubdirs = false, hasThumb = hasThumb, lastModifiedMs = albumTs
                     )
                 }
                 documentId.startsWith(PREFIX_TRACK) -> {
@@ -169,10 +171,10 @@ class PowerfinDocumentsProvider : DocumentsProvider() {
 
             when {
                 parentDocumentId == DOC_ROOT -> {
-                    addDirectoryRow(cursor, cols, DOC_ARTISTS, "Artists", hasSubdirs = true, hasThumb = false, lastModifiedMs = catalogTs)
-                    addDirectoryRow(cursor, cols, DOC_ALBUMS, "Albums", hasSubdirs = true, hasThumb = false, lastModifiedMs = catalogTs)
+                    addDirectoryRow(cursor, cols, DOC_ARTISTS, "Artists", hasSubdirs = true, hasThumb = false, lastModifiedMs = cacheTs)
+                    addDirectoryRow(cursor, cols, DOC_ALBUMS, "Albums", hasSubdirs = true, hasThumb = false, lastModifiedMs = cacheTs)
                     addDirectoryRow(cursor, cols, DOC_CACHED, "Cached Offline", hasSubdirs = false, hasThumb = false, lastModifiedMs = cacheTs)
-                    addDirectoryRow(cursor, cols, DOC_FAVORITES, "Favorites", hasSubdirs = false, hasThumb = false, lastModifiedMs = catalogTs)
+                    addDirectoryRow(cursor, cols, DOC_FAVORITES, "Favorites", hasSubdirs = false, hasThumb = false, lastModifiedMs = cacheTs)
                     if (db.getCachedTracks(CachedTracksSort.MOST_RECENT).isNotEmpty()) {
                         addPlaylistRow(cursor, cols, DOC_CACHED_PLAYLIST, CACHED_PLAYLIST_DISPLAY_NAME, cacheTs)
                     }
@@ -180,24 +182,27 @@ class PowerfinDocumentsProvider : DocumentsProvider() {
                 parentDocumentId == DOC_ARTISTS -> {
                     for (artist in db.getDistinctArtists()) {
                         val docId = PREFIX_ARTIST + Uri.encode(artist)
-                        addDirectoryRow(cursor, cols, docId, artist, hasSubdirs = true, hasThumb = false, lastModifiedMs = catalogTs)
+                        val artistTs = maxOf(db.getArtistLastModifiedMs(artist), catalogTs)
+                        addDirectoryRow(cursor, cols, docId, artist, hasSubdirs = true, hasThumb = false, lastModifiedMs = artistTs)
                     }
                 }
                 parentDocumentId.startsWith(PREFIX_ARTIST) -> {
                     val artist = Uri.decode(parentDocumentId.removePrefix(PREFIX_ARTIST))
                     for ((albumId, albumName) in db.getAlbumsForArtist(artist)) {
+                        val albumTs = maxOf(db.getAlbumLastModifiedMs(albumId), catalogTs)
                         addDirectoryRow(
                             cursor, cols, PREFIX_ALBUM + albumId, albumName,
-                            hasSubdirs = false, hasThumb = true, lastModifiedMs = catalogTs
+                            hasSubdirs = false, hasThumb = true, lastModifiedMs = albumTs
                         )
                     }
                 }
                 parentDocumentId == DOC_ALBUMS -> {
                     for ((albumId, albumName, albumArtist) in db.getAllAlbums()) {
                         val display = if (albumArtist.isNotBlank()) "$albumName — $albumArtist" else albumName
+                        val albumTs = maxOf(db.getAlbumLastModifiedMs(albumId), catalogTs)
                         addDirectoryRow(
                             cursor, cols, PREFIX_ALBUM + albumId, display,
-                            hasSubdirs = false, hasThumb = true, lastModifiedMs = catalogTs
+                            hasSubdirs = false, hasThumb = true, lastModifiedMs = albumTs
                         )
                     }
                 }

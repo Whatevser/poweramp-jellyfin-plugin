@@ -273,7 +273,10 @@ class PowerfinDatabase private constructor(context: Context) :
     }
 
     fun findTrackByTitleAndArtist(title: String, artist: String?): TrackEntity? {
-        val cleanTitle = title.removeSuffix(" [Offline]").trim()
+        val cleanTitle = title
+            .removeSuffix(" [Cached]")
+            .removeSuffix(" [Offline]")
+            .trim()
         val sql = if (!artist.isNullOrBlank()) {
             "SELECT * FROM tracks WHERE LOWER(title) = LOWER(?) AND (LOWER(artist) = LOWER(?) OR LOWER(album_artist) = LOWER(?)) LIMIT 1"
         } else {
@@ -364,6 +367,24 @@ class PowerfinDatabase private constructor(context: Context) :
 
     fun getCacheStateModifiedMs(): Long =
         getSetting(KEY_CACHE_STATE_MODIFIED_MS, "0").toLongOrNull() ?: 0L
+
+    fun getAlbumLastModifiedMs(albumId: String): Long {
+        readableDatabase.rawQuery(
+            "SELECT COALESCE(MAX(modified_ms), 0) FROM tracks WHERE album_id = ?",
+            arrayOf(albumId)
+        ).use { c ->
+            return if (c.moveToFirst()) c.getLong(0) else 0L
+        }
+    }
+
+    fun getArtistLastModifiedMs(albumArtist: String): Long {
+        readableDatabase.rawQuery(
+            "SELECT COALESCE(MAX(modified_ms), 0) FROM tracks WHERE album_artist = ?",
+            arrayOf(albumArtist)
+        ).use { c ->
+            return if (c.moveToFirst()) c.getLong(0) else 0L
+        }
+    }
 
     fun bumpCacheStateModifiedMs(): Long {
         val now = System.currentTimeMillis()

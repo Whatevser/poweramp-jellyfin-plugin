@@ -11,6 +11,7 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import androidx.work.workDataOf
 import com.powerfin.bridge.cache.TrackCacheManager
 import com.powerfin.bridge.data.PowerfinDatabase
 import com.powerfin.bridge.data.ServerMode
@@ -107,7 +108,18 @@ class CoverArtCacheWorker(
 
     override suspend fun doWork(): Result {
         val cache = TrackCacheManager(applicationContext)
-        val downloaded = cache.prefetchAllAlbumCovers(shouldStop = { isStopped })
+        val downloaded = cache.prefetchAllAlbumCovers(
+            shouldStop = { isStopped },
+            onProgress = { processed, total, newlyCached ->
+                setProgressAsync(
+                    workDataOf(
+                        KEY_DONE to processed,
+                        KEY_TOTAL to total,
+                        KEY_NEWLY_CACHED to newlyCached
+                    )
+                )
+            }
+        )
         if (downloaded > 0) {
             PowerampScannerHelper.notifyCacheChanged(
                 applicationContext,
@@ -119,9 +131,12 @@ class CoverArtCacheWorker(
     }
 
     companion object {
-        private const val UNIQUE_NAME = "powerfin_cover_art_cache"
+        const val UNIQUE_NAME = "powerfin_cover_art_cache"
+        const val KEY_DONE = "done"
+        const val KEY_TOTAL = "total"
+        const val KEY_NEWLY_CACHED = "newly_cached"
 
-        fun enqueue(context: Context) {
+        fun enqueue(context: Context, replace: Boolean = false) {
             val constraints = Constraints.Builder()
                 .setRequiredNetworkType(NetworkType.CONNECTED)
                 .build()
@@ -130,9 +145,13 @@ class CoverArtCacheWorker(
                 .build()
             WorkManager.getInstance(context).enqueueUniqueWork(
                 UNIQUE_NAME,
-                ExistingWorkPolicy.KEEP,
+                if (replace) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP,
                 req
             )
+        }
+
+        fun cancel(context: Context) {
+            WorkManager.getInstance(context).cancelUniqueWork(UNIQUE_NAME)
         }
     }
 }
@@ -191,19 +210,41 @@ class FullLibraryCacheWorker(
         val db = PowerfinDatabase.getInstance(applicationContext)
         val cache = TrackCacheManager(applicationContext)
         val uncachedIds = db.getUncachedTrackIds(limit = 50_000)
+        val total = uncachedIds.size
+        var processed = 0
+
+        setProgress(workDataOf(KEY_DONE to 0, KEY_TOTAL to total, KEY_CURRENT_TITLE to ""))
 
         for (id in uncachedIds) {
             if (isStopped) break
             val cfg = db.loadConfig()
             if (cache.isCacheCapReached(cfg)) break
             val track = db.getTrackById(id) ?: continue
+            setProgress(
+                workDataOf(
+                    KEY_DONE to processed,
+                    KEY_TOTAL to total,
+                    KEY_CURRENT_TITLE to track.title
+                )
+            )
             cache.downloadTrackToForeverCache(track)
+            processed++
+            setProgress(
+                workDataOf(
+                    KEY_DONE to processed,
+                    KEY_TOTAL to total,
+                    KEY_CURRENT_TITLE to track.title
+                )
+            )
         }
         return Result.success()
     }
 
     companion object {
-        private const val UNIQUE_NAME = "powerfin_cache_all"
+        const val UNIQUE_NAME = "powerfin_cache_all"
+        const val KEY_DONE = "done"
+        const val KEY_TOTAL = "total"
+        const val KEY_CURRENT_TITLE = "current_title"
 
         fun enqueue(context: Context, wifiOnly: Boolean = true) {
             val constraints = Constraints.Builder()

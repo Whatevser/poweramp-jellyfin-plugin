@@ -38,5 +38,6 @@ object PowerampTrackProviderConsts {
 
     // Suffix appended to cached track titles in Poweramp when "Mark Cached in Poweramp" is enabled.
     // Using a suffix preserves A-Z title sorting in Poweramp's library categories.
-    const val OFFLINE_TITLE_SUFFIX = " [Offline]"
+    const val OFFLINE_TITLE_SUFFIX = " [Cached]"
+    const val LEGACY_OFFLINE_TITLE_SUFFIX = " [Offline]"
 }
