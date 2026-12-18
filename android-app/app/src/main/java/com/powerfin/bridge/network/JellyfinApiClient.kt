@@ -240,7 +240,7 @@ class JellyfinApiClient {
 
                 if (resp.isSuccessful) {
                     val json = runCatching { JSONObject(body) }.getOrNull()
-                    val pluginName = json?.optString("plugin").orEmpty()
+                    val pluginName = json?.optStringAny("plugin", "Plugin").orEmpty()
                     if (json == null || !pluginName.equals("Powerfin", ignoreCase = true)) {
                         return PluginDiagnostic(
                             state = PluginHealthState.ERROR,
@@ -254,8 +254,8 @@ class JellyfinApiClient {
                         )
                     }
 
-                    val version = json.optString("version", "1.0.0")
-                    val capsArr = json.optJSONArray("capabilities")
+                    val version = json.optStringAny("version", "Version", defaultValue = "1.0.0")
+                    val capsArr = json.optJSONArrayAny("capabilities", "Capabilities")
                     val caps = buildList {
                         if (capsArr != null) {
                             for (i in 0 until capsArr.length()) {
@@ -414,7 +414,7 @@ class JellyfinApiClient {
                 if (resp.isSuccessful) {
                     val body = resp.body?.string().orEmpty()
                     val json = runCatching { JSONObject(body) }.getOrNull()
-                    if (json != null && json.has("serverCursorUtc")) {
+                    if (json != null && json.hasAny("serverCursorUtc", "ServerCursorUtc")) {
                         null
                     } else {
                         "Endpoint: GET $syncUrl\nHTTP ${resp.code} returned invalid JSON: ${body.take(200)}"
@@ -504,55 +504,9 @@ class JellyfinApiClient {
             }
 
             val json = JSONObject(resp.body?.string().orEmpty())
-            val isFull = json.optBoolean("fullSync", forceFull)
-            val newCursor = json.optString("serverCursorUtc", "")
-            val tracksArr = json.optJSONArray("tracks") ?: JSONArray()
-            val deletedArr = json.optJSONArray("deletedIds") ?: JSONArray()
-
-            val tracks = ArrayList<TrackEntity>(tracksArr.length())
-            for (i in 0 until tracksArr.length()) {
-                val obj = tracksArr.getJSONObject(i)
-                val waveB64 = obj.optString("waveformBase64", "")
-                val waveBytes = if (waveB64.isNotBlank()) {
-                    runCatching { Base64.decode(waveB64, Base64.DEFAULT) }.getOrNull()
-                } else null
-
-                tracks.add(
-                    TrackEntity(
-                        id = obj.getString("id"),
-                        title = obj.optString("title", "Unknown Track"),
-                        artist = obj.optString("artist", "Unknown Artist"),
-                        albumArtist = obj.optString("albumArtist", "Unknown Artist"),
-                        album = obj.optString("album", "Unknown Album"),
-                        albumId = obj.optString("albumId", obj.getString("id")),
-                        genre = obj.optString("genre", ""),
-                        trackNumber = obj.optInt("trackNumber", 0),
-                        discNumber = obj.optInt("discNumber", 1),
-                        year = obj.optInt("year", 0),
-                        durationMs = obj.optLong("durationMs", 0L),
-                        bitrate = obj.optInt("bitrate", 0),
-                        sizeBytes = obj.optLong("sizeBytes", 0L),
-                        container = obj.optString("container", "mp3"),
-                        mimeType = obj.optString("mimeType", "audio/mpeg"),
-                        fileName = obj.optString("fileName", "${obj.getString("id")}.mp3"),
-                        isFavorite = obj.optBoolean("isFavorite", false),
-                        playCount = obj.optInt("playCount", 0),
-                        hasCover = obj.optBoolean("hasCover", false),
-                        hasLyrics = obj.optBoolean("hasLyrics", false),
-                        waveform = waveBytes,
-                        lyrics = null,
-                        modifiedMs = obj.optLong("modifiedEpochMs", System.currentTimeMillis())
-                    )
-                )
-            }
-
-            val deleted = ArrayList<String>(deletedArr.length())
-            for (i in 0 until deletedArr.length()) {
-                deleted.add(deletedArr.getString(i))
-            }
-
-            onBatchReady(tracks, isFull, deleted)
-            return SyncOutcome(tracks.size, deleted.size, newCursor, usedPlugin = true, pluginDiagnostic = diagnostic)
+            val parsed = parsePluginSyncPayload(json, forceFull)
+            onBatchReady(parsed.tracks, parsed.isFull, parsed.deletedIds)
+            return SyncOutcome(parsed.tracks.size, parsed.deletedIds.size, parsed.newCursor, usedPlugin = true, pluginDiagnostic = diagnostic)
         }
     }
 
@@ -738,7 +692,7 @@ class JellyfinApiClient {
                 client.newCall(pluginReq).execute().use { resp ->
                     if (!resp.isSuccessful) return@use null
                     JSONObject(resp.body?.string().orEmpty())
-                        .optString("content")
+                        .optStringAny("content", "Content")
                         .takeIf { it.isNotBlank() }
                 }
             }.getOrNull()
@@ -814,6 +768,66 @@ class JellyfinApiClient {
 
     companion object {
         private const val POWERFIN_PLUGIN_GUID_COMPACT = "d8f62a4b9c314e72b1a85e2c9f01a742"
+
+        internal data class ParsedPluginSync(
+            val isFull: Boolean,
+            val newCursor: String,
+            val tracks: List<TrackEntity>,
+            val deletedIds: List<String>
+        )
+
+        internal fun parsePluginSyncPayload(json: JSONObject, defaultFullSync: Boolean): ParsedPluginSync {
+            val isFull = json.optBooleanAny("fullSync", "FullSync", defaultValue = defaultFullSync)
+            val newCursor = json.optStringAny("serverCursorUtc", "ServerCursorUtc")
+            val tracksArr = json.optJSONArrayAny("tracks", "Tracks") ?: JSONArray()
+            val deletedArr = json.optJSONArrayAny("deletedIds", "DeletedIds") ?: JSONArray()
+
+            val tracks = ArrayList<TrackEntity>(tracksArr.length())
+            for (i in 0 until tracksArr.length()) {
+                val obj = tracksArr.getJSONObject(i)
+                val trackId = obj.optStringAny("id", "Id")
+                if (trackId.isBlank()) continue
+                val waveB64 = obj.optStringAny("waveformBase64", "WaveformBase64")
+                val waveBytes = if (waveB64.isNotBlank()) {
+                    runCatching { Base64.decode(waveB64, Base64.DEFAULT) }.getOrNull()
+                } else null
+
+                tracks.add(
+                    TrackEntity(
+                        id = trackId,
+                        title = obj.optStringAny("title", "Title", defaultValue = "Unknown Track"),
+                        artist = obj.optStringAny("artist", "Artist", defaultValue = "Unknown Artist"),
+                        albumArtist = obj.optStringAny("albumArtist", "AlbumArtist", defaultValue = "Unknown Artist"),
+                        album = obj.optStringAny("album", "Album", defaultValue = "Unknown Album"),
+                        albumId = obj.optStringAny("albumId", "AlbumId", defaultValue = trackId),
+                        genre = obj.optStringAny("genre", "Genre"),
+                        trackNumber = obj.optIntAny("trackNumber", "TrackNumber", defaultValue = 0),
+                        discNumber = obj.optIntAny("discNumber", "DiscNumber", defaultValue = 1),
+                        year = obj.optIntAny("year", "Year", defaultValue = 0),
+                        durationMs = obj.optLongAny("durationMs", "DurationMs", defaultValue = 0L),
+                        bitrate = obj.optIntAny("bitrate", "Bitrate", defaultValue = 0),
+                        sizeBytes = obj.optLongAny("sizeBytes", "SizeBytes", defaultValue = 0L),
+                        container = obj.optStringAny("container", "Container", defaultValue = "mp3"),
+                        mimeType = obj.optStringAny("mimeType", "MimeType", defaultValue = "audio/mpeg"),
+                        fileName = obj.optStringAny("fileName", "FileName", defaultValue = "$trackId.mp3"),
+                        isFavorite = obj.optBooleanAny("isFavorite", "IsFavorite", defaultValue = false),
+                        playCount = obj.optIntAny("playCount", "PlayCount", defaultValue = 0),
+                        hasCover = obj.optBooleanAny("hasCover", "HasCover", defaultValue = false),
+                        hasLyrics = obj.optBooleanAny("hasLyrics", "HasLyrics", defaultValue = false),
+                        waveform = waveBytes,
+                        lyrics = null,
+                        modifiedMs = obj.optLongAny("modifiedEpochMs", "ModifiedEpochMs", defaultValue = System.currentTimeMillis())
+                    )
+                )
+            }
+
+            val deleted = ArrayList<String>(deletedArr.length())
+            for (i in 0 until deletedArr.length()) {
+                deleted.add(deletedArr.getString(i))
+            }
+
+            return ParsedPluginSync(isFull, newCursor, tracks, deleted)
+        }
 
         fun normalizeUrl(url: String): String {
             val trimmed = url.trim().trimEnd('/')
@@ -935,4 +949,45 @@ private class ProxyTlsSocket(
         val parts = host.split('.')
         return parts.size == 4 && parts.all { p -> p.toIntOrNull()?.let { it in 0..255 } == true }
     }
+}
+
+private fun JSONObject.hasAny(vararg keys: String): Boolean =
+    keys.any { has(it) && !isNull(it) }
+
+private fun JSONObject.optStringAny(vararg keys: String, defaultValue: String = ""): String {
+    for (key in keys) {
+        if (has(key) && !isNull(key)) {
+            val v = optString(key, "")
+            if (v.isNotEmpty()) return v
+        }
+    }
+    return defaultValue
+}
+
+private fun JSONObject.optIntAny(vararg keys: String, defaultValue: Int = 0): Int {
+    for (key in keys) {
+        if (has(key) && !isNull(key)) return optInt(key, defaultValue)
+    }
+    return defaultValue
+}
+
+private fun JSONObject.optLongAny(vararg keys: String, defaultValue: Long = 0L): Long {
+    for (key in keys) {
+        if (has(key) && !isNull(key)) return optLong(key, defaultValue)
+    }
+    return defaultValue
+}
+
+private fun JSONObject.optBooleanAny(vararg keys: String, defaultValue: Boolean = false): Boolean {
+    for (key in keys) {
+        if (has(key) && !isNull(key)) return optBoolean(key, defaultValue)
+    }
+    return defaultValue
+}
+
+private fun JSONObject.optJSONArrayAny(vararg keys: String): JSONArray? {
+    for (key in keys) {
+        if (has(key) && !isNull(key)) return optJSONArray(key)
+    }
+    return null
 }

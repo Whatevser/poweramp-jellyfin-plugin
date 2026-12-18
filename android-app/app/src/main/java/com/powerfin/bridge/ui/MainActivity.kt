@@ -481,7 +481,10 @@ private fun PowerfinScreen() {
                     OutlinedTextField(
                         value = serverHostInput,
                         onValueChange = { raw ->
-                            if (raw.contains("://") || raw.contains('/')) {
+                            val looksLikeHostPort = raw.count { it == ':' } == 1 &&
+                                !raw.startsWith("[") &&
+                                raw.substringAfter(':').let { it.isNotEmpty() && it.all(Char::isDigit) }
+                            if (raw.contains("://") || raw.contains('/') || looksLikeHostPort) {
                                 val parsed = ServerUrlHelper.parseInput(
                                     raw = raw,
                                     fallbackScheme = serverScheme,
