@@ -21,7 +21,7 @@ class PowerfinDatabase private constructor(context: Context) :
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
         db.enableWriteAheadLogging()
-        db.execSQL("PRAGMA busy_timeout = 5000")
+        db.rawQuery("PRAGMA busy_timeout = 5000", null).use { it.moveToFirst() }
     }
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -381,7 +381,7 @@ class PowerfinDatabase private constructor(context: Context) :
                 COUNT(*),
                 COUNT(DISTINCT album_id),
                 COUNT(DISTINCT album_artist),
-                SUM(CASE WHEN is_cached = 1 THEN 1 ELSE 0 END),
+                COALESCE(SUM(CASE WHEN is_cached = 1 THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN is_cached = 1 THEN cached_size ELSE 0 END), 0)
             FROM tracks
             """.trimIndent(),
