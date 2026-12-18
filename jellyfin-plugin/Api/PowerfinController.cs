@@ -58,12 +58,15 @@ public sealed class PowerfinController : ControllerBase
     }
 
     /// <summary>
-    /// Fast full or delta music catalog sync scoped strictly to the authenticated Jellyfin user.
+    /// Fast full or delta music catalog sync scoped strictly to the authenticated Jellyfin user
+    /// (and optionally a specific Jellyfin library/folder via <paramref name="parentId"/>).
     /// </summary>
     [HttpGet("sync")]
     [ProducesResponseType(StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]
-    public ActionResult<PowerfinSyncResponse> Sync([FromQuery] string? since)
+    public ActionResult<PowerfinSyncResponse> Sync(
+        [FromQuery] string? since,
+        [FromQuery] Guid? parentId = null)
     {
         if (!TryGetAuthenticatedUserId(out var userId))
         {
@@ -77,7 +80,7 @@ public sealed class PowerfinController : ControllerBase
             sinceUtc = parsed;
         }
 
-        var response = _indexService.BuildDeltaSync(userId, sinceUtc);
+        var response = _indexService.BuildDeltaSync(userId, sinceUtc, parentId);
         return Ok(response);
     }
 

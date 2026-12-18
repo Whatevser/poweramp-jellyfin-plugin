@@ -54,7 +54,7 @@ public sealed class PowerfinIndexService
         }
     }
 
-    public PowerfinSyncResponse BuildDeltaSync(Guid userId, DateTime? sinceUtc)
+    public PowerfinSyncResponse BuildDeltaSync(Guid userId, DateTime? sinceUtc, Guid? parentId = null)
     {
         var user = _userManager.GetUserById(userId);
         var query = new InternalItemsQuery(user)
@@ -62,6 +62,19 @@ public sealed class PowerfinIndexService
             IncludeItemTypes = [BaseItemKind.Audio],
             Recursive = true
         };
+
+        if (parentId.HasValue && parentId.Value != Guid.Empty)
+        {
+            var parentItem = _libraryManager.GetItemById(parentId.Value);
+            if (parentItem is CollectionFolder)
+            {
+                query.TopParentIds = [parentId.Value];
+            }
+            else if (parentItem is not null)
+            {
+                query.AncestorIds = [parentId.Value];
+            }
+        }
 
         var allAudio = _libraryManager.GetItemList(query);
         var nowUtc = DateTime.UtcNow;
@@ -75,13 +88,28 @@ public sealed class PowerfinIndexService
                 continue;
             }
 
-            var modifiedUtc = audio.DateModified.Kind == DateTimeKind.Utc
-                ? audio.DateModified
-                : audio.DateModified.ToUniversalTime();
+            var modifiedUtc = NormalizeUtc(audio.DateModified);
+            var createdUtc = NormalizeUtc(audio.DateCreated);
+            var savedUtc = NormalizeUtc(audio.DateLastSaved);
+            var effectiveModified = modifiedUtc;
+            if (createdUtc > effectiveModified)
+            {
+                effectiveModified = createdUtc;
+            }
+
+            if (savedUtc > effectiveModified)
+            {
+                effectiveModified = savedUtc;
+            }
 
             var userData = user is not null ? _userDataManager.GetUserData(user, audio) : null;
-            var lastPlayedUtc = userData?.LastPlayedDate?.ToUniversalTime();
-            var effectiveModified = lastPlayedUtc > modifiedUtc ? lastPlayedUtc.Value : modifiedUtc;
+            var lastPlayedUtc = userData?.LastPlayedDate is DateTime played
+                ? NormalizeUtc(played)
+                : (DateTime?)null;
+            if (lastPlayedUtc > effectiveModified)
+            {
+                effectiveModified = lastPlayedUtc.Value;
+            }
 
             if (!isFull && effectiveModified <= sinceUtc!.Value)
             {
@@ -111,6 +139,9 @@ public sealed class PowerfinIndexService
             DeletedIds = deleted
         };
     }
+
+    private static DateTime NormalizeUtc(DateTime value)
+        => value.Kind == DateTimeKind.Utc ? value : value.ToUniversalTime();
 
     private PowerfinTrackDto MapAudio(Audio audio, bool isFavorite, int playCount, DateTime effectiveModifiedUtc)
     {
