@@ -21,10 +21,10 @@ jobs:
       plugin_version: ${{ steps.package.outputs.version }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup .NET 10 SDK
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@v6
         with:
           dotnet-version: '10.0.x'
 
@@ -56,7 +56,7 @@ jobs:
           echo "Built ${ZIP_NAME} (MD5: ${MD5})"
 
       - name: Upload Jellyfin Plugin Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: jellyfin-plugin-powerfin
           path: jellyfin-plugin/Jellyfin.Plugin.Powerfin_*.zip
@@ -66,16 +66,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: 'temurin'
           java-version: '17'
 
       - name: Setup Gradle 8.11.1 (no binary wrapper JAR required)
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v5
         with:
           gradle-version: '8.11.1'
 
@@ -115,13 +115,13 @@ jobs:
           "$APKSIGNER" verify --verbose --print-certs "$APK_PATH"
 
       - name: Upload Sideloadable Debug APK
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: powerfin-android-debug-apk
           path: android-app/app/build/outputs/apk/debug/*.apk
 
       - name: Upload Release APK
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: powerfin-android-release-apk
           path: android-app/app/build/outputs/apk/release/*.apk
@@ -133,10 +133,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: artifacts
 
@@ -164,7 +164,7 @@ jobs:
           git diff --cached --quiet || (git commit -m "chore: update Jellyfin manifest for ${TAG_NAME}" && git push origin HEAD:main)
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
           files: |
