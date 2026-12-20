@@ -80,6 +80,7 @@ class SettingsSchemaTest {
             reverseProxyBasicPassword = "rppass-secret",
             reverseProxyHeaderName = "CF-Access-Client-Id",
             reverseProxyHeaderValue = "cf-secret-token",
+            useProxyForUpdates = true,
             lastSyncCursor = "2026-12-18T00:00:00Z",
             lastSyncEpochMs = 1766016000000L
         )

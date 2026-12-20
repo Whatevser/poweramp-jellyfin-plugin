@@ -1,6 +1,7 @@
 package com.powerfin.bridge.network
 
 import android.os.Build
+import com.powerfin.bridge.BuildConfig
 import com.powerfin.bridge.data.AppConfig
 import com.powerfin.bridge.data.HttpScheme
 import com.powerfin.bridge.data.JellyfinLibrary
@@ -74,6 +75,11 @@ class JellyfinApiClient {
     private var cachedProxyClient: OkHttpClient = baseClient
 
     /**
+     * Returns the direct (unproxied) shared [OkHttpClient].
+     */
+    fun directHttpClient(): OkHttpClient = baseClient
+
+    /**
      * Returns a pooled [OkHttpClient] configured for [config]'s forward proxy settings
      * (direct, HTTP forward proxy, or HTTPS forward proxy with optional HTTP Basic credentials).
      */
@@ -130,7 +136,7 @@ class JellyfinApiClient {
 
     fun buildJellyfinAuthValue(deviceId: String, accessToken: String? = null): String {
         val safeDevice = (Build.MODEL ?: "Android").replace("\"", "").ifBlank { "Android" }
-        val base = """MediaBrowser Client="Powerfin", Device="$safeDevice", DeviceId="$deviceId", Version="1.1.5""""
+        val base = """MediaBrowser Client="Powerfin", Device="$safeDevice", DeviceId="$deviceId", Version="${BuildConfig.VERSION_NAME}""""
         return if (!accessToken.isNullOrBlank()) """$base, Token="$accessToken"""" else base
     }
 

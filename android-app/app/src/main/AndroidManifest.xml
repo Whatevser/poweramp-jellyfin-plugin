@@ -8,6 +8,12 @@
 
     <queries>
         <package android:name="com.maxmpz.audioplayer" />
+        <package android:name="dev.imranr.obtainium" />
+        <package android:name="dev.imranr.obtainium.fdroid" />
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="obtainium" />
+        </intent>
     </queries>
 
     <application

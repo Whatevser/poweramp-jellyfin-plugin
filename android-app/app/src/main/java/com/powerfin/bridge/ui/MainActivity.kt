@@ -1,11 +1,13 @@
 package com.powerfin.bridge.ui
 
 import android.annotation.SuppressLint
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.database.ContentObserver
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -98,6 +100,9 @@ import com.powerfin.bridge.data.SettingsBackupCodec
 import com.powerfin.bridge.data.TrackEntity
 import com.powerfin.bridge.network.JellyfinApiClient
 import com.powerfin.bridge.provider.PowerampScannerHelper
+import com.powerfin.bridge.update.AppUpdateChecker
+import com.powerfin.bridge.update.ObtainiumLinkBuilder
+import com.powerfin.bridge.update.UpdateCheckResult
 import com.powerfin.bridge.workers.CoverArtCacheWorker
 import com.powerfin.bridge.workers.FullLibraryCacheWorker
 import com.powerfin.bridge.workers.LibrarySyncWorker
@@ -225,6 +230,20 @@ private fun PowerfinScreen() {
     // Settings Backup & Restore (TODO #7)
     var exportIncludeCredentials by remember { mutableStateOf(true) }
 
+    // App Management (updates & Obtainium)
+    val supportedAbis = remember { Build.SUPPORTED_ABIS.toList() }
+    val primaryAbi = remember { supportedAbis.firstOrNull().orEmpty().ifBlank { "ARM" } }
+    var checkingUpdates by remember { mutableStateOf(false) }
+    var updateResult by remember { mutableStateOf<UpdateCheckResult?>(null) }
+    var showObtainiumMissingDialog by remember { mutableStateOf(false) }
+
+    fun isObtainiumInstalled(): Boolean = runCatching {
+        val probe = Intent(Intent.ACTION_VIEW, Uri.parse("obtainium://app/"))
+        context.packageManager.resolveActivity(probe, 0) != null
+    }.getOrDefault(false)
+
+    var obtainiumInstalled by remember { mutableStateOf(isObtainiumInstalled()) }
+
     var statusMessage by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
@@ -294,6 +313,7 @@ private fun PowerfinScreen() {
         stats = db.getStats()
         coverStats = cacheManager.getCoverCacheStats()
         batteryExempt = powerManager?.isIgnoringBatteryOptimizations(context.packageName) == true
+        obtainiumInstalled = isObtainiumInstalled()
         if (reloadInputs) {
             syncInputsFromConfig(loaded)
         }
@@ -661,6 +681,39 @@ private fun PowerfinScreen() {
                     }
                 ) {
                     Text("Cancel")
+                }
+            }
+        )
+    }
+
+    if (showObtainiumMissingDialog) {
+        AlertDialog(
+            onDismissRequest = { showObtainiumMissingDialog = false },
+            title = { Text("Obtainium Not Installed", fontWeight = FontWeight.SemiBold) },
+            text = {
+                Text(
+                    "Obtainium was not detected on this device. The pre-configured obtainium:// import link has been copied to your clipboard."
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showObtainiumMissingDialog = false
+                        runCatching {
+                            context.startActivity(
+                                Intent(Intent.ACTION_VIEW, Uri.parse(ObtainiumLinkBuilder.OBTAINIUM_RELEASES_URL))
+                            )
+                        }.onFailure {
+                            showNotice("No browser found to open Obtainium releases.")
+                        }
+                    }
+                ) {
+                    Text("Get Obtainium")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showObtainiumMissingDialog = false }) {
+                    Text("Close")
                 }
             }
         )
@@ -1813,6 +1866,236 @@ private fun PowerfinScreen() {
                     ) {
                         Text("Open Poweramp")
                     }
+                }
+            }
+
+            // 5. App Management (Updates, Obtainium & GitHub)
+            ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text("App Management", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        text = "Installed: Powerfin v${BuildConfig.VERSION_NAME} · $primaryAbi",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    val hasForwardProxy = config.forwardProxyEnabled && config.forwardProxyHost.isNotBlank()
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Use Forward Proxy for Updates", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                text = when {
+                                    hasForwardProxy && config.useProxyForUpdates ->
+                                        "GitHub update checks route via ${config.forwardProxyScheme.wireValue}://${config.forwardProxyHost}:${config.forwardProxyPort}."
+                                    hasForwardProxy ->
+                                        "GitHub update checks connect directly without Forward Proxy."
+                                    else ->
+                                        "Enable and save Forward Proxy above to route update checks through it."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = config.useProxyForUpdates,
+                            enabled = hasForwardProxy,
+                            onCheckedChange = { enabled ->
+                                db.saveConfig(config.copy(useProxyForUpdates = enabled))
+                                refreshState()
+                            }
+                        )
+                    }
+
+                    Button(
+                        enabled = !checkingUpdates,
+                        onClick = {
+                            checkingUpdates = true
+                            val snapshot = config
+                            scope.launch {
+                                val res = withContext(Dispatchers.IO) {
+                                    val routeViaProxy = snapshot.useProxyForUpdates &&
+                                        snapshot.forwardProxyEnabled &&
+                                        snapshot.forwardProxyHost.isNotBlank()
+                                    val client = if (routeViaProxy) {
+                                        api.httpClientFor(snapshot)
+                                    } else {
+                                        api.directHttpClient()
+                                    }
+                                    AppUpdateChecker.checkForUpdate(
+                                        client = client,
+                                        currentVersion = BuildConfig.VERSION_NAME,
+                                        supportedAbis = supportedAbis
+                                    )
+                                }
+                                updateResult = res
+                                checkingUpdates = false
+                                when (res) {
+                                    is UpdateCheckResult.UpdateAvailable ->
+                                        showNotice("Update available: Powerfin v${res.release.versionName}")
+                                    is UpdateCheckResult.UpToDate ->
+                                        showNotice("Powerfin is up to date (v${res.currentVersion}).")
+                                    is UpdateCheckResult.Error ->
+                                        showNotice(res.message)
+                                }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (checkingUpdates) "Checking GitHub..." else "Check for Updates")
+                    }
+
+                    if (checkingUpdates) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+
+                    when (val res = updateResult) {
+                        is UpdateCheckResult.UpdateAvailable -> {
+                            Surface(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = MaterialTheme.shapes.small,
+                                color = MaterialTheme.colorScheme.primaryContainer
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = "Update available: v${res.release.versionName}",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                                    )
+                                    if (!res.release.apkAssetName.isNullOrBlank()) {
+                                        val sizePart = if (res.release.apkSizeBytes > 0L) {
+                                            " (${formatBytes(res.release.apkSizeBytes)})"
+                                        } else {
+                                            ""
+                                        }
+                                        Text(
+                                            text = "${res.release.apkAssetName}$sizePart",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                                        )
+                                    }
+                                    val notesPreview = res.release.releaseNotes
+                                        .lines()
+                                        .map { it.trim() }
+                                        .filter { it.isNotEmpty() }
+                                        .take(3)
+                                        .joinToString("\n")
+                                    if (notesPreview.isNotBlank()) {
+                                        Text(
+                                            text = notesPreview,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                                        )
+                                    }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Button(
+                                            onClick = {
+                                                val targetUrl = res.release.apkDownloadUrl ?: res.release.htmlUrl
+                                                runCatching {
+                                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)))
+                                                }.onFailure {
+                                                    showNotice("No browser found to download APK.")
+                                                }
+                                            },
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Text("Download APK")
+                                        }
+                                        OutlinedButton(
+                                            onClick = {
+                                                runCatching {
+                                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(res.release.htmlUrl)))
+                                                }.onFailure {
+                                                    showNotice("No browser found to open release page.")
+                                                }
+                                            },
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Text("Release Page")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        is UpdateCheckResult.UpToDate -> {
+                            Text(
+                                text = "Up to date — Powerfin v${res.currentVersion} is the latest Android release.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+
+                        is UpdateCheckResult.Error -> {
+                            Text(
+                                text = res.message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+
+                        null -> Unit
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                val deepLink = ObtainiumLinkBuilder.buildDeepLinkUri()
+                                try {
+                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(deepLink)))
+                                } catch (_: ActivityNotFoundException) {
+                                    val clipboard = context.getSystemService(ClipboardManager::class.java)
+                                    clipboard?.setPrimaryClip(ClipData.newPlainText("Obtainium Import Link", deepLink))
+                                    showObtainiumMissingDialog = true
+                                } catch (e: Exception) {
+                                    showNotice("Could not launch Obtainium: ${e.message}")
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Add to Obtainium")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                runCatching {
+                                    context.startActivity(
+                                        Intent(Intent.ACTION_VIEW, Uri.parse(ObtainiumLinkBuilder.GITHUB_REPO_URL))
+                                    )
+                                }.onFailure {
+                                    showNotice("No browser found to open GitHub.")
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Visit GitHub")
+                        }
+                    }
+
+                    Text(
+                        text = if (obtainiumInstalled) {
+                            "Add to Obtainium forwards Android-only release filters and automatic ARM ABI selection."
+                        } else {
+                            "Obtainium link pre-configures Android-only app-v* tracking so Jellyfin plugin updates never trigger false alerts."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             }
 

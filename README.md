@@ -1,4 +1,4 @@
-# Powerfin v1.1 — Jellyfin to Poweramp Bridge
+# Powerfin v1.2 — Jellyfin to Poweramp Bridge
 
 Powerfin connects your **Jellyfin 12.x** music library directly to **Poweramp** on **Android 12+** (`minSdk 31`) via Android's Storage Access Framework (`DocumentsProvider`) and the official Poweramp Track Provider API.
 
@@ -20,15 +20,16 @@ Powerfin connects your **Jellyfin 12.x** music library directly to **Poweramp** 
   - Structured Server URL form (`https://` / `http://`, host auto-parse, port defaulting to `8096`).
   - Optional **Forward Proxy** (HTTP or HTTPS proxy endpoint with optional HTTP Basic credentials) and **Reverse Proxy** (base path, Basic Auth using `X-Emby-Authorization`, and custom headers).
   - Schema-enforced **Settings JSON Export & Import** (with optional exclusion of passwords/tokens).
-- **Compact Split ARM APKs:**
+- **Compact Split ARM APKs & Built-in App Management:**
   - R8 minified and resource-shrunk release builds split into `powerfin-android-arm64-v8a.apk` (~2.4 MB) and `powerfin-android-armeabi-v7a.apk` (~2.4 MB).
+  - Built-in **App Management** card with GitHub update checking (optionally routed via Forward Proxy), one-tap **Add to Obtainium** deep link (pre-configured for Android-only releases & ABI auto-filtering), and direct GitHub link.
 
 ## Releases & CI
 
-Every GitHub Release bundles the latest signed split ARM APKs (`arm64-v8a` & `armeabi-v7a`) together with the latest Jellyfin 12.x plugin ZIP:
+Android APKs and the Jellyfin plugin are released **completely independently** so Obtainium and in-app update checks never trigger false alerts on plugin-only updates:
 
-- **Android workflow** (`.github/workflows/build-android.yml`): runs unit tests (including `SettingsSchemaTest` and Poweramp provider/API tests), builds & verifies signed split release APKs when `android-app/**` changes, and carries over the latest Jellyfin plugin ZIP.
-- **Jellyfin plugin workflow** (`.github/workflows/build-jellyfin-plugin.yml`): builds `.NET 10` `Jellyfin.Plugin.Powerfin_*.zip` when `jellyfin-plugin/**` changes, carries over the latest signed split ARM APKs, and updates `manifest.json`.
+- **Android workflow** (`.github/workflows/build-android.yml`): triggers on `android-app/**` changes and `app-v*` tags, runs unit tests (including `SettingsSchemaTest`, Obtainium/update tests, and Poweramp provider/API tests), builds & verifies signed split APKs, and publishes `Powerfin Android v<version>` (`make_latest: "true"`) with **APKs only**.
+- **Jellyfin plugin workflow** (`.github/workflows/build-jellyfin-plugin.yml`): triggers on `jellyfin-plugin/**` changes and `plugin-v*` tags, builds `.NET 10` `Jellyfin.Plugin.Powerfin_<version>.zip`, publishes `Powerfin Jellyfin Plugin v<version>` (`make_latest: "false"`) with **plugin ZIP only**, and updates `manifest.json`.
 
 ## Setup
 

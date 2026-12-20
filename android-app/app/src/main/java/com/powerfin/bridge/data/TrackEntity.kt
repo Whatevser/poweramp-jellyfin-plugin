@@ -373,6 +373,9 @@ data class AppConfig(
     val reverseProxyHeaderName: String = "",
     val reverseProxyHeaderValue: String = "",
 
+    // App management & update checking
+    val useProxyForUpdates: Boolean = false,
+
     // Sync state (runtime)
     val lastSyncCursor: String = "",
     val lastSyncEpochMs: Long = 0L

@@ -337,6 +337,17 @@ object SettingsSchema {
             write = { cfg, v -> cfg.copy(reverseProxyHeaderValue = v) }
         ),
 
+        // --- App Management & Updates ---
+        SettingSpec(
+            propertyName = "useProxyForUpdates",
+            dbKey = "use_proxy_for_updates",
+            backupKey = "useProxyForUpdates",
+            defaultValue = "false",
+            backupPolicy = BackupPolicy.INCLUDE,
+            read = { it.useProxyForUpdates.toString() },
+            write = { cfg, v -> cfg.copy(useProxyForUpdates = v.equals("true", ignoreCase = true)) }
+        ),
+
         // --- Sync Runtime Metadata ---
         SettingSpec(
             propertyName = "lastSyncCursor",

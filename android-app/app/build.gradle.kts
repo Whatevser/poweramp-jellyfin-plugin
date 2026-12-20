@@ -7,7 +7,7 @@ plugins {
 }
 
 val baseVersionCode = System.getenv("ANDROID_VERSION_CODE")?.toIntOrNull() ?: 1
-val appVersionName = System.getenv("ANDROID_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.1.5"
+val appVersionName = System.getenv("ANDROID_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.2.0"
 
 android {
     namespace = "com.powerfin.bridge"

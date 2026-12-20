@@ -6,7 +6,7 @@ on:
     paths:
       - 'jellyfin-plugin/**'
     tags:
-      - 'v*'
+      - 'plugin-v*'
   pull_request:
     branches: [ main, master ]
     paths:
@@ -15,15 +15,11 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Optional release tag (e.g. v1.1). Leave blank for build-YYYYMMDD-HHMMSS.'
+        description: 'Optional plugin release tag (e.g. plugin-v1.1.7.0). Leave blank for auto plugin-v1.2.<run>.0.'
         required: false
         default: ''
       release_title:
         description: 'Optional release title override.'
-        required: false
-        default: ''
-      android_run_id:
-        description: 'Optional build-android.yml run ID to bundle exact split APKs from.'
         required: false
         default: ''
 
@@ -57,14 +53,12 @@ jobs:
           INPUT_TITLE: ${{ inputs.release_title }}
         run: |
           if [ -n "$INPUT_TAG" ]; then
-            RAW="${INPUT_TAG#v}"
-            RELEASE_TAG="$INPUT_TAG"
-          elif [[ "${GITHUB_REF_NAME}" == v* ]]; then
-            RAW="${GITHUB_REF_NAME#v}"
-            RELEASE_TAG="${GITHUB_REF_NAME}"
+            RAW="${INPUT_TAG#plugin-v}"
+            RAW="${RAW#v}"
+          elif [[ "${GITHUB_REF_NAME}" == plugin-v* ]]; then
+            RAW="${GITHUB_REF_NAME#plugin-v}"
           else
-            RAW="1.1.${GITHUB_RUN_NUMBER}"
-            RELEASE_TAG="build-$(date -u +%Y%m%d-%H%M%S)"
+            RAW="1.2.${GITHUB_RUN_NUMBER}"
           fi
 
           # Ensure 4-part assembly/manifest version (major.minor.build.revision)
@@ -77,10 +71,18 @@ jobs:
             VERSION="${RAW}"
           fi
 
+          if [[ "${GITHUB_REF_NAME}" == plugin-v* ]]; then
+            RELEASE_TAG="${GITHUB_REF_NAME}"
+          elif [[ "$INPUT_TAG" == plugin-v* ]]; then
+            RELEASE_TAG="$INPUT_TAG"
+          else
+            RELEASE_TAG="plugin-v${VERSION}"
+          fi
+
           if [ -n "$INPUT_TITLE" ]; then
             RELEASE_NAME="$INPUT_TITLE"
           else
-            RELEASE_NAME="Powerfin (${RELEASE_TAG}) — Plugin v${VERSION}"
+            RELEASE_NAME="Powerfin Jellyfin Plugin v${VERSION}"
           fi
 
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
@@ -122,84 +124,19 @@ jobs:
           name: jellyfin-plugin-powerfin
           path: jellyfin-plugin/Jellyfin.Plugin.Powerfin_*.zip
 
-      - name: Stage Combined Release Assets (New Plugin + Latest Split ARM APKs)
-        if: github.event_name != 'pull_request'
-        id: stage
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          ANDROID_RUN_ID_INPUT: ${{ inputs.android_run_id }}
-        run: |
-          mkdir -p release-assets
-          cp jellyfin-plugin/Jellyfin.Plugin.Powerfin_*.zip release-assets/
-
-          APK_NOTE="No previous split Android APKs found to bundle."
-          if [ -n "$ANDROID_RUN_ID_INPUT" ]; then
-            echo "Downloading split APKs directly from specified build-android.yml run ${ANDROID_RUN_ID_INPUT}"
-            mkdir -p tmp-apk
-            gh run download "$ANDROID_RUN_ID_INPUT" --name powerfin-android-release-apks --dir tmp-apk
-            while IFS= read -r -d '' f; do
-              base=$(basename "$f")
-              case "$base" in
-                *arm64-v8a*) cp "$f" release-assets/powerfin-android-arm64-v8a.apk ;;
-                *armeabi-v7a*) cp "$f" release-assets/powerfin-android-armeabi-v7a.apk ;;
-              esac
-            done < <(find tmp-apk -type f -name '*.apk' -print0)
-            if [ -f release-assets/powerfin-android-arm64-v8a.apk ] && [ -f release-assets/powerfin-android-armeabi-v7a.apk ]; then
-              ARM64_SIZE=$(du -h release-assets/powerfin-android-arm64-v8a.apk | awk '{print $1}')
-              ARMV7_SIZE=$(du -h release-assets/powerfin-android-armeabi-v7a.apk | awk '{print $1}')
-              APK_NOTE="\`powerfin-android-arm64-v8a.apk\` (${ARM64_SIZE}) and \`powerfin-android-armeabi-v7a.apk\` (${ARMV7_SIZE}) from CI run \`${ANDROID_RUN_ID_INPUT}\`."
-            fi
-          else
-            PREV_APK_TAG=$(gh api "repos/${REPO}/releases?per_page=30" \
-              --jq '[.[] | select((.assets | map(.name)) as $n | ($n | index("powerfin-android-arm64-v8a.apk")) and ($n | index("powerfin-android-armeabi-v7a.apk")))] | sort_by(.published_at) | reverse | .[0].tag_name // ""')
-
-            if [ -n "$PREV_APK_TAG" ]; then
-              echo "Carrying over latest split APKs from release ${PREV_APK_TAG}"
-              gh release download "$PREV_APK_TAG" \
-                --pattern 'powerfin-android-arm64-v8a.apk' \
-                --pattern 'powerfin-android-armeabi-v7a.apk' \
-                --dir release-assets --clobber
-              ARM64_SIZE=$(du -h release-assets/powerfin-android-arm64-v8a.apk | awk '{print $1}')
-              ARMV7_SIZE=$(du -h release-assets/powerfin-android-armeabi-v7a.apk | awk '{print $1}')
-              APK_NOTE="\`powerfin-android-arm64-v8a.apk\` (${ARM64_SIZE}) and \`powerfin-android-armeabi-v7a.apk\` (${ARMV7_SIZE}) from release \`${PREV_APK_TAG}\`."
-            else
-              LAST_APK_RUN=$(gh run list --workflow build-android.yml --status success --limit 1 --json databaseId --jq '.[0].databaseId // ""')
-              if [ -n "$LAST_APK_RUN" ]; then
-                echo "Carrying over latest split APKs from build-android.yml run ${LAST_APK_RUN}"
-                mkdir -p tmp-apk
-                gh run download "$LAST_APK_RUN" --name powerfin-android-release-apks --dir tmp-apk
-                while IFS= read -r -d '' f; do
-                  base=$(basename "$f")
-                  case "$base" in
-                    *arm64-v8a*) cp "$f" release-assets/powerfin-android-arm64-v8a.apk ;;
-                    *armeabi-v7a*) cp "$f" release-assets/powerfin-android-armeabi-v7a.apk ;;
-                  esac
-                done < <(find tmp-apk -type f -name '*.apk' -print0)
-                if [ -f release-assets/powerfin-android-arm64-v8a.apk ] && [ -f release-assets/powerfin-android-armeabi-v7a.apk ]; then
-                  ARM64_SIZE=$(du -h release-assets/powerfin-android-arm64-v8a.apk | awk '{print $1}')
-                  ARMV7_SIZE=$(du -h release-assets/powerfin-android-armeabi-v7a.apk | awk '{print $1}')
-                  APK_NOTE="\`powerfin-android-arm64-v8a.apk\` (${ARM64_SIZE}) and \`powerfin-android-armeabi-v7a.apk\` (${ARMV7_SIZE}) from CI run \`${LAST_APK_RUN}\`."
-                fi
-              fi
-            fi
-          fi
-
-          ls -lh release-assets
-          echo "apk_note=${APK_NOTE}" >> "$GITHUB_OUTPUT"
-
-      - name: Publish Combined GitHub Release
+      - name: Publish Jellyfin Plugin GitHub Release (Plugin ZIP Only)
         if: github.event_name != 'pull_request'
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.version.outputs.release_tag }}
           name: ${{ steps.version.outputs.release_name }}
-          make_latest: "true"
+          make_latest: "false"
           body: |
             - **Jellyfin 12.x Plugin**: `${{ steps.package.outputs.zip_name }}` (v${{ steps.version.outputs.version }}, MD5 `${{ steps.package.outputs.md5 }}`)
-            - **Android 12+ Split APKs (`arm64-v8a` & `armeabi-v7a`)**: ${{ steps.stage.outputs.apk_note }}
+            - **Jellyfin Plugin Repository Manifest**: `https://raw.githubusercontent.com/${{ github.repository }}/main/manifest.json`
+            - **Android APK**: Released separately under `app-v*` tags (see [Latest Release](https://github.com/${{ github.repository }}/releases/latest)) so Obtainium never triggers false updates on server-only plugin releases.
           generate_release_notes: true
-          files: release-assets/*
+          files: jellyfin-plugin/${{ steps.package.outputs.zip_name }}
 
       - name: Update Jellyfin Plugin Repository Manifest
         if: github.event_name != 'pull_request'

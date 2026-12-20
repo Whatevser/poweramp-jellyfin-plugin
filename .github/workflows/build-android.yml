@@ -6,7 +6,7 @@ on:
     paths:
       - 'android-app/**'
     tags:
-      - 'v*'
+      - 'app-v*'
   pull_request:
     branches: [ main, master ]
     paths:
@@ -15,14 +15,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Optional release tag (e.g. v1.1). Leave blank for build-YYYYMMDD-HHMMSS.'
+        description: 'Optional Android release tag (e.g. app-v1.2.0). Leave blank for auto app-v1.2.<versionCode>.'
         required: false
         default: ''
-      publish_release:
-        description: 'Publish GitHub Release (set false when staging APKs for a coordinated release)'
-        required: false
-        type: boolean
-        default: true
 
 permissions:
   contents: write
@@ -70,26 +65,27 @@ jobs:
           # Offset by 100; Gradle applies ABI suffix (*10 + 1 for armeabi-v7a, *10 + 2 for arm64-v8a)
           VERSION_CODE=$((100 + GITHUB_RUN_NUMBER))
           if [ -n "$INPUT_TAG" ]; then
-            RELEASE_TAG="$INPUT_TAG"
-            RAW="${INPUT_TAG#v}"
+            RAW="${INPUT_TAG#app-v}"
+            RAW="${RAW#v}"
             DOT_COUNT=$(awk -F'.' '{print NF-1}' <<< "$RAW")
             if [ "$DOT_COUNT" -eq 1 ]; then
               VERSION_NAME="${RAW}.0"
             else
               VERSION_NAME="${RAW}"
             fi
-          elif [[ "${GITHUB_REF_NAME}" == v* ]]; then
+            RELEASE_TAG="app-v${VERSION_NAME}"
+          elif [[ "${GITHUB_REF_NAME}" == app-v* ]]; then
+            RAW="${GITHUB_REF_NAME#app-v}"
+            DOT_COUNT=$(awk -F'.' '{print NF-1}' <<< "$RAW")
+            if [ "$DOT_COUNT" -eq 1 ]; then
+              VERSION_NAME="${RAW}.0"
+            else
+              VERSION_NAME="${RAW}"
+            fi
             RELEASE_TAG="${GITHUB_REF_NAME}"
-            RAW="${GITHUB_REF_NAME#v}"
-            DOT_COUNT=$(awk -F'.' '{print NF-1}' <<< "$RAW")
-            if [ "$DOT_COUNT" -eq 1 ]; then
-              VERSION_NAME="${RAW}.0"
-            else
-              VERSION_NAME="${RAW}"
-            fi
           else
-            VERSION_NAME="1.1.${VERSION_CODE}"
-            RELEASE_TAG="build-$(date -u +%Y%m%d-%H%M%S)"
+            VERSION_NAME="1.2.${VERSION_CODE}"
+            RELEASE_TAG="app-v${VERSION_NAME}"
           fi
           echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
           echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
@@ -125,12 +121,9 @@ jobs:
           name: powerfin-android-release-apks
           path: android-app/app/build/outputs/apk/release/app-*-release.apk
 
-      - name: Stage Combined Release Assets (Split ARM APKs + Latest Plugin)
-        if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.publish_release)
+      - name: Stage Android Release Assets (Split ARM APKs Only)
+        if: github.event_name != 'pull_request'
         id: stage
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
         run: |
           mkdir -p release-assets
           cp android-app/app/build/outputs/apk/release/app-arm64-v8a-release.apk release-assets/powerfin-android-arm64-v8a.apk
@@ -139,42 +132,20 @@ jobs:
           ARM64_SIZE=$(du -h release-assets/powerfin-android-arm64-v8a.apk | awk '{print $1}')
           ARMV7_SIZE=$(du -h release-assets/powerfin-android-armeabi-v7a.apk | awk '{print $1}')
 
-          PLUGIN_NOTE="No previous Jellyfin plugin ZIP found to bundle."
-          PREV_PLUGIN_TAG=$(gh api "repos/${REPO}/releases?per_page=30" \
-            --jq '[.[] | select(.assets[]? | .name | startswith("Jellyfin.Plugin.Powerfin_") and endswith(".zip"))] | sort_by(.published_at) | reverse | .[0].tag_name // ""')
-
-          if [ -n "$PREV_PLUGIN_TAG" ]; then
-            echo "Carrying over latest Jellyfin plugin ZIP from release ${PREV_PLUGIN_TAG}"
-            gh release download "$PREV_PLUGIN_TAG" --pattern 'Jellyfin.Plugin.Powerfin_*.zip' --dir release-assets --clobber
-            PLUGIN_FILE=$(find release-assets -maxdepth 1 -type f -name 'Jellyfin.Plugin.Powerfin_*.zip' -exec basename {} \; | head -n 1)
-            PLUGIN_NOTE="Carried over \`${PLUGIN_FILE}\` from release \`${PREV_PLUGIN_TAG}\`."
-          else
-            LAST_PLUGIN_RUN=$(gh run list --workflow build-jellyfin-plugin.yml --status success --limit 1 --json databaseId --jq '.[0].databaseId // ""')
-            if [ -n "$LAST_PLUGIN_RUN" ]; then
-              echo "Carrying over latest Jellyfin plugin ZIP from build-jellyfin-plugin.yml run ${LAST_PLUGIN_RUN}"
-              mkdir -p tmp-plugin
-              gh run download "$LAST_PLUGIN_RUN" --name jellyfin-plugin-powerfin --dir tmp-plugin
-              find tmp-plugin -type f -name 'Jellyfin.Plugin.Powerfin_*.zip' -exec cp {} release-assets/ \;
-              PLUGIN_FILE=$(find release-assets -maxdepth 1 -type f -name 'Jellyfin.Plugin.Powerfin_*.zip' -exec basename {} \; | head -n 1)
-              PLUGIN_NOTE="Carried over \`${PLUGIN_FILE}\` from CI run \`${LAST_PLUGIN_RUN}\`."
-            fi
-          fi
-
           ls -lh release-assets
           echo "arm64_size=${ARM64_SIZE}" >> "$GITHUB_OUTPUT"
           echo "armv7_size=${ARMV7_SIZE}" >> "$GITHUB_OUTPUT"
-          echo "plugin_note=${PLUGIN_NOTE}" >> "$GITHUB_OUTPUT"
 
-      - name: Publish Combined GitHub Release
-        if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.publish_release)
+      - name: Publish Android GitHub Release
+        if: github.event_name != 'pull_request'
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.version.outputs.release_tag }}
-          name: Powerfin (${{ steps.version.outputs.release_tag }}) — Android v${{ steps.version.outputs.version_name }}
+          name: Powerfin Android v${{ steps.version.outputs.version_name }}
           make_latest: "true"
           body: |
             - **Android APK (`arm64-v8a`, modern 64-bit ARM)**: `powerfin-android-arm64-v8a.apk` (${{ steps.stage.outputs.arm64_size }}, v${{ steps.version.outputs.version_name }})
             - **Android APK (`armeabi-v7a`, legacy 32-bit ARM)**: `powerfin-android-armeabi-v7a.apk` (${{ steps.stage.outputs.armv7_size }}, v${{ steps.version.outputs.version_name }})
-            - **Jellyfin Plugin**: ${{ steps.stage.outputs.plugin_note }}
+            - **Jellyfin 12.x Plugin**: Released independently under `plugin-v*` tags and auto-updated in Jellyfin via `https://raw.githubusercontent.com/${{ github.repository }}/main/manifest.json`.
           generate_release_notes: true
-          files: release-assets/*
+          files: release-assets/*.apk
