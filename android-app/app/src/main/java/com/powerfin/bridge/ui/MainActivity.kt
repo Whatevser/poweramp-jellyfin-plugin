@@ -18,10 +18,11 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -36,6 +37,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -80,6 +83,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.powerfin.bridge.BuildConfig
 import com.powerfin.bridge.cache.TrackCacheManager
@@ -220,10 +224,15 @@ private fun PowerfinScreen() {
     var reverseHeaderNameInput by remember { mutableStateOf(config.reverseProxyHeaderName) }
     var reverseHeaderValueInput by remember { mutableStateOf(config.reverseProxyHeaderValue) }
 
-    // Cache controls draft state (MB up to 32,000 MB & Last N tracks)
+    // Cache controls draft state & picker menus
     var mbSliderVal by remember(config.maxCacheMb) { mutableFloatStateOf(config.maxCacheMb.toFloat()) }
     var maxCacheMbInput by remember(config.maxCacheMb) { mutableStateOf(config.maxCacheMb.toString()) }
     var maxTracksInput by remember(config.maxCachedTracks) { mutableStateOf(config.maxCachedTracks.toString()) }
+    var showRetentionMenu by remember { mutableStateOf(false) }
+    var showLimitPickerDialog by remember { mutableStateOf(false) }
+    var showLookaheadMenu by remember { mutableStateOf(false) }
+    var showCodecMenu by remember { mutableStateOf(false) }
+    var showBitrateMenu by remember { mutableStateOf(false) }
     var pendingDestructive by remember { mutableStateOf<PendingDestructiveAction?>(null) }
 
     // Plugin diagnostics (TODO #6)
@@ -787,6 +796,164 @@ private fun PowerfinScreen() {
         )
     }
 
+    if (showLimitPickerDialog && config.cachePolicy != CachePolicy.FOREVER) {
+        val isSizeCap = config.cachePolicy == CachePolicy.MAX_SIZE_MB
+        AlertDialog(
+            onDismissRequest = {
+                mbSliderVal = config.maxCacheMb.toFloat()
+                maxCacheMbInput = config.maxCacheMb.toString()
+                maxTracksInput = config.maxCachedTracks.toString()
+                showLimitPickerDialog = false
+            },
+            title = {
+                Text(
+                    text = if (isSizeCap) "Size Cap" else "Last Played",
+                    fontWeight = FontWeight.SemiBold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (isSizeCap) {
+                        Slider(
+                            value = mbSliderVal.coerceIn(50f, AppConfig.MAX_CACHE_MB_LIMIT.toFloat()),
+                            onValueChange = { raw ->
+                                val snapped = (((raw / 50f).toInt()) * 50).coerceIn(50, AppConfig.MAX_CACHE_MB_LIMIT)
+                                mbSliderVal = snapped.toFloat()
+                                maxCacheMbInput = snapped.toString()
+                            },
+                            valueRange = 50f..AppConfig.MAX_CACHE_MB_LIMIT.toFloat()
+                        )
+                        listOf(
+                            listOf(1024 to "1 GB", 2048 to "2 GB", 4096 to "4 GB"),
+                            listOf(8192 to "8 GB", 16384 to "16 GB", 32000 to "32 GB")
+                        ).forEach { rowPresets ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                rowPresets.forEach { (mb, label) ->
+                                    OutlinedButton(
+                                        onClick = {
+                                            mbSliderVal = mb.toFloat()
+                                            maxCacheMbInput = mb.toString()
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text(label, maxLines = 1, softWrap = false)
+                                    }
+                                }
+                            }
+                        }
+                        OutlinedTextField(
+                            value = maxCacheMbInput,
+                            onValueChange = { raw ->
+                                val digits = raw.filter { it.isDigit() }.take(5)
+                                maxCacheMbInput = digits
+                                digits.toIntOrNull()?.let { parsed ->
+                                    mbSliderVal = parsed.coerceIn(50, AppConfig.MAX_CACHE_MB_LIMIT).toFloat()
+                                }
+                            },
+                            label = { Text("MB (1–32000)") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    } else {
+                        listOf(
+                            listOf(25, 50, 100),
+                            listOf(250, 500, 1000)
+                        ).forEach { rowPresets ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                rowPresets.forEach { preset ->
+                                    OutlinedButton(
+                                        onClick = { maxTracksInput = preset.toString() },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text("$preset", maxLines = 1, softWrap = false)
+                                    }
+                                }
+                            }
+                        }
+                        OutlinedTextField(
+                            value = maxTracksInput,
+                            onValueChange = { maxTracksInput = it.filter { ch -> ch.isDigit() }.take(6) },
+                            label = { Text("Tracks") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                if (isSizeCap) {
+                    val parsedMb = maxCacheMbInput.toIntOrNull()
+                    Button(
+                        enabled = parsedMb != null &&
+                            parsedMb in 1..AppConfig.MAX_CACHE_MB_LIMIT &&
+                            parsedMb != config.maxCacheMb,
+                        onClick = {
+                            val newCapMb = (parsedMb ?: config.maxCacheMb).coerceIn(1, AppConfig.MAX_CACHE_MB_LIMIT)
+                            showLimitPickerDialog = false
+                            applyConfigWithEvictionGuard(
+                                candidate = config.copy(maxCacheMb = newCapMb),
+                                actionDescription = "Setting Size Cap to $newCapMb MB",
+                                onApplied = { evicted ->
+                                    showNotice(
+                                        if (evicted > 0) "Size Cap: $newCapMb MB (cleared $evicted older tracks)."
+                                        else "Size Cap set to $newCapMb MB."
+                                    )
+                                }
+                            )
+                        }
+                    ) {
+                        Text("Apply")
+                    }
+                } else {
+                    val parsedTracks = maxTracksInput.toIntOrNull()
+                    Button(
+                        enabled = parsedTracks != null &&
+                            parsedTracks in 1..100_000 &&
+                            parsedTracks != config.maxCachedTracks,
+                        onClick = {
+                            val count = (parsedTracks ?: config.maxCachedTracks).coerceIn(1, 100_000)
+                            showLimitPickerDialog = false
+                            applyConfigWithEvictionGuard(
+                                candidate = config.copy(maxCachedTracks = count),
+                                actionDescription = "Limiting cache to Last Played $count tracks",
+                                onApplied = { evicted ->
+                                    showNotice(
+                                        if (evicted > 0) "Last Played: $count tracks (cleared $evicted older tracks)."
+                                        else "Last Played limit set to $count tracks."
+                                    )
+                                }
+                            )
+                        }
+                    ) {
+                        Text("Apply")
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        mbSliderVal = config.maxCacheMb.toFloat()
+                        maxCacheMbInput = config.maxCacheMb.toString()
+                        maxTracksInput = config.maxCachedTracks.toString()
+                        showLimitPickerDialog = false
+                    }
+                ) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
     if (showClearCacheDialog) {
         AlertDialog(
             onDismissRequest = { showClearCacheDialog = false },
@@ -1327,11 +1494,12 @@ private fun PowerfinScreen() {
                         }
 
                         Row(
-                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Button(
                                 enabled = !busy && serverHostInput.isNotBlank() && usernameInput.isNotBlank(),
+                                modifier = Modifier.weight(1f),
                                 onClick = {
                                     busy = true
                                     statusMessage = "Authenticating and checking Powerfin plugin..."
@@ -1395,6 +1563,7 @@ private fun PowerfinScreen() {
                                 val hasUnsavedServerChanges = buildDraftConfig(config) != config
                                 OutlinedButton(
                                     enabled = hasUnsavedServerChanges,
+                                    modifier = Modifier.weight(1f),
                                     onClick = {
                                         val next = buildDraftConfig(config)
                                         db.saveConfig(next)
@@ -1719,7 +1888,7 @@ private fun PowerfinScreen() {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text("Auto-Cache Album Art", style = MaterialTheme.typography.bodyMedium)
                                 Text(
-                                    "Prefetch lightweight ~40 KB covers on sync (no audio).",
+                                    "Prefetch covers on sync (no audio).",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -1737,306 +1906,247 @@ private fun PowerfinScreen() {
                             )
                         }
 
-                        // Compact Retention Mode (single horizontal row)
-                        Text("Cache Retention", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                        // Row 1: Two vertical columns — Cache Retention | Size Cap / Last Played
                         Row(
-                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            listOf(
-                                CachePolicy.FOREVER to "Forever",
-                                CachePolicy.MAX_SIZE_MB to "Size Cap (MB)",
-                                CachePolicy.LAST_N_TRACKS to "Last N Tracks"
-                            ).forEach { (policy, shortLabel) ->
-                                FilterChip(
-                                    selected = config.cachePolicy == policy,
-                                    onClick = {
-                                        if (policy == config.cachePolicy) return@FilterChip
-                                        val candidate = config.copy(cachePolicy = policy)
-                                        applyConfigWithEvictionGuard(
-                                            candidate = candidate,
-                                            actionDescription = "Switching to '${policy.label}'",
-                                            onApplied = { evicted ->
-                                                showNotice(
-                                                    if (evicted > 0) {
-                                                        "Cache mode: $shortLabel (cleared $evicted older tracks)."
-                                                    } else {
-                                                        "Cache mode set to $shortLabel."
-                                                    }
-                                                )
-                                            }
-                                        )
-                                    },
-                                    label = { Text(shortLabel) }
-                                )
-                            }
-                        }
-
-                        when (config.cachePolicy) {
-                            CachePolicy.FOREVER -> {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
                                 Text(
-                                    text = "Keeps all played tracks offline with no automatic eviction.",
-                                    style = MaterialTheme.typography.bodySmall,
+                                    text = "Cache Retention",
+                                    style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
-                            }
-
-                            CachePolicy.MAX_SIZE_MB -> {
-                                Slider(
-                                    value = mbSliderVal.coerceIn(50f, AppConfig.MAX_CACHE_MB_LIMIT.toFloat()),
-                                    onValueChange = { raw ->
-                                        val snapped = (((raw / 50f).toInt()) * 50).coerceIn(50, AppConfig.MAX_CACHE_MB_LIMIT)
-                                        mbSliderVal = snapped.toFloat()
-                                        maxCacheMbInput = snapped.toString()
-                                    },
-                                    onValueChangeFinished = {
-                                        val newCapMb = mbSliderVal.toInt().coerceIn(1, AppConfig.MAX_CACHE_MB_LIMIT)
-                                        if (newCapMb != config.maxCacheMb) {
-                                            val candidate = config.copy(maxCacheMb = newCapMb)
-                                            applyConfigWithEvictionGuard(
-                                                candidate = candidate,
-                                                actionDescription = "Setting cache size cap to $newCapMb MB",
-                                                onApplied = { evicted ->
-                                                    showNotice(
-                                                        if (evicted > 0) {
-                                                            "Cache cap set to $newCapMb MB; cleared $evicted older tracks."
-                                                        } else {
-                                                            "Cache cap set to $newCapMb MB."
-                                                        }
-                                                    )
-                                                }
-                                            )
-                                        }
-                                    },
-                                    valueRange = 50f..AppConfig.MAX_CACHE_MB_LIMIT.toFloat()
-                                )
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    OutlinedTextField(
-                                        value = maxCacheMbInput,
-                                        onValueChange = { raw ->
-                                            val digits = raw.filter { it.isDigit() }.take(5)
-                                            maxCacheMbInput = digits
-                                            digits.toIntOrNull()?.let { parsed ->
-                                                mbSliderVal = parsed.coerceIn(50, AppConfig.MAX_CACHE_MB_LIMIT).toFloat()
-                                            }
-                                        },
-                                        label = { Text("Cap in MB (saved: ${config.maxCacheMb}, max 32000)") },
-                                        singleLine = true,
-                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    val parsedMb = maxCacheMbInput.toIntOrNull()
-                                    Button(
-                                        enabled = parsedMb != null &&
-                                            parsedMb in 1..AppConfig.MAX_CACHE_MB_LIMIT &&
-                                            parsedMb != config.maxCacheMb,
-                                        onClick = {
-                                            val newCapMb = (maxCacheMbInput.toIntOrNull() ?: config.maxCacheMb)
-                                                .coerceIn(1, AppConfig.MAX_CACHE_MB_LIMIT)
-                                            val candidate = config.copy(maxCacheMb = newCapMb)
-                                            applyConfigWithEvictionGuard(
-                                                candidate = candidate,
-                                                actionDescription = "Setting cache size cap to $newCapMb MB",
-                                                onApplied = { evicted ->
-                                                    showNotice(
-                                                        if (evicted > 0) {
-                                                            "Cache cap set to $newCapMb MB; cleared $evicted older tracks."
-                                                        } else {
-                                                            "Cache cap set to $newCapMb MB."
-                                                        }
-                                                    )
-                                                }
-                                            )
-                                        }
+                                Box(modifier = Modifier.fillMaxWidth()) {
+                                    OutlinedButton(
+                                        onClick = { showRetentionMenu = true },
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                        modifier = Modifier.fillMaxWidth()
                                     ) {
-                                        Text("Apply")
-                                    }
-                                }
-                            }
-
-                            CachePolicy.LAST_N_TRACKS -> {
-                                Row(
-                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    listOf(25, 50, 100, 250, 500).forEach { preset ->
-                                        FilterChip(
-                                            selected = config.maxCachedTracks == preset,
-                                            onClick = {
-                                                maxTracksInput = preset.toString()
-                                                val candidate = config.copy(maxCachedTracks = preset)
-                                                applyConfigWithEvictionGuard(
-                                                    candidate = candidate,
-                                                    actionDescription = "Limiting cache to last $preset played tracks",
-                                                    onApplied = { evicted ->
-                                                        showNotice(
-                                                            if (evicted > 0) {
-                                                                "Kept last $preset tracks; cleared $evicted older tracks."
-                                                            } else {
-                                                                "Cache limit set to last $preset tracks."
-                                                            }
-                                                        )
-                                                    }
-                                                )
-                                            },
-                                            label = { Text("$preset") }
+                                        Text(
+                                            text = "${config.cachePolicy.label} ▾",
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
                                         )
                                     }
-                                }
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    OutlinedTextField(
-                                        value = maxTracksInput,
-                                        onValueChange = { maxTracksInput = it.filter { ch -> ch.isDigit() }.take(6) },
-                                        label = { Text("Keep Last N Tracks (saved: ${config.maxCachedTracks})") },
-                                        singleLine = true,
-                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    val parsedTracks = maxTracksInput.toIntOrNull()
-                                    Button(
-                                        enabled = parsedTracks != null &&
-                                            parsedTracks in 1..100_000 &&
-                                            parsedTracks != config.maxCachedTracks,
-                                        onClick = {
-                                            val count = (maxTracksInput.toIntOrNull() ?: config.maxCachedTracks).coerceIn(1, 100_000)
-                                            val candidate = config.copy(maxCachedTracks = count)
-                                            applyConfigWithEvictionGuard(
-                                                candidate = candidate,
-                                                actionDescription = "Limiting cache to last $count played tracks",
-                                                onApplied = { evicted ->
-                                                    showNotice(
-                                                        if (evicted > 0) {
-                                                            "Kept last $count tracks; cleared $evicted older tracks."
-                                                        } else {
-                                                            "Cache limit set to last $count tracks."
+                                    DropdownMenu(
+                                        expanded = showRetentionMenu,
+                                        onDismissRequest = { showRetentionMenu = false }
+                                    ) {
+                                        CachePolicy.entries.forEach { policy ->
+                                            DropdownMenuItem(
+                                                text = { Text(policy.label) },
+                                                onClick = {
+                                                    showRetentionMenu = false
+                                                    if (policy == config.cachePolicy) return@DropdownMenuItem
+                                                    applyConfigWithEvictionGuard(
+                                                        candidate = config.copy(cachePolicy = policy),
+                                                        actionDescription = "Switching to '${policy.label}'",
+                                                        onApplied = { evicted ->
+                                                            showNotice(
+                                                                if (evicted > 0) "${policy.label} (cleared $evicted older tracks)."
+                                                                else "Retention set to ${policy.label}."
+                                                            )
                                                         }
                                                     )
                                                 }
                                             )
                                         }
-                                    ) {
-                                        Text("Apply")
                                     }
+                                }
+                            }
+
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                val limitLabel = when (config.cachePolicy) {
+                                    CachePolicy.FOREVER -> "Limit"
+                                    CachePolicy.MAX_SIZE_MB -> "Size Cap"
+                                    CachePolicy.LAST_N_TRACKS -> "Last Played"
+                                }
+                                val limitValue = when (config.cachePolicy) {
+                                    CachePolicy.FOREVER -> "Unlimited"
+                                    CachePolicy.MAX_SIZE_MB -> "${config.maxCacheMb} MB"
+                                    CachePolicy.LAST_N_TRACKS -> "${config.maxCachedTracks} tracks"
+                                }
+                                Text(
+                                    text = limitLabel,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                OutlinedButton(
+                                    enabled = config.cachePolicy != CachePolicy.FOREVER,
+                                    onClick = {
+                                        mbSliderVal = config.maxCacheMb.toFloat()
+                                        maxCacheMbInput = config.maxCacheMb.toString()
+                                        maxTracksInput = config.maxCachedTracks.toString()
+                                        showLimitPickerDialog = true
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = if (config.cachePolicy == CachePolicy.FOREVER) limitValue else "$limitValue ▾",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
                                 }
                             }
                         }
 
-                        HorizontalDivider()
-
+                        // Row 2: Lookahead picker button
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("Lookahead Pre-Cache", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                             Text(
-                                text = if (config.precacheNextCount == 0) "Off" else "Next ${config.precacheNextCount}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                text = "Lookahead",
+                                style = MaterialTheme.typography.bodyMedium,
+                                modifier = Modifier.weight(1f)
                             )
-                        }
-                        Row(
-                            modifier = Modifier.horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            listOf(0 to "Off", 1 to "1", 2 to "2", 3 to "3", 5 to "5").forEach { (count, label) ->
-                                FilterChip(
-                                    selected = config.precacheNextCount == count,
-                                    onClick = {
-                                        if (config.precacheNextCount != count) {
-                                            db.saveConfig(config.copy(precacheNextCount = count))
-                                            refreshState()
-                                        }
-                                    },
-                                    label = { Text(label) }
-                                )
+                            Box {
+                                val lookaheadText = when (config.precacheNextCount) {
+                                    0 -> "Off"
+                                    1 -> "1 track"
+                                    else -> "${config.precacheNextCount} tracks"
+                                }
+                                OutlinedButton(
+                                    onClick = { showLookaheadMenu = true },
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
+                                ) {
+                                    Text("$lookaheadText ▾", maxLines = 1, softWrap = false)
+                                }
+                                DropdownMenu(
+                                    expanded = showLookaheadMenu,
+                                    onDismissRequest = { showLookaheadMenu = false }
+                                ) {
+                                    listOf(0 to "Off", 1 to "1 track", 2 to "2 tracks", 3 to "3 tracks", 5 to "5 tracks").forEach { (count, label) ->
+                                        DropdownMenuItem(
+                                            text = { Text(label) },
+                                            onClick = {
+                                                showLookaheadMenu = false
+                                                if (config.precacheNextCount != count) {
+                                                    db.saveConfig(config.copy(precacheNextCount = count))
+                                                    refreshState()
+                                                }
+                                            }
+                                        )
+                                    }
+                                }
                             }
                         }
 
-                        HorizontalDivider()
-
+                        // Row 3: Two vertical columns — Codec | Bitrate
                         val transcodingAvailable = config.isConfigured &&
                             config.serverMode == ServerMode.POWERFIN_PLUGIN &&
                             (pluginDiag.state != PluginHealthState.HEALTHY || pluginDiag.transcodeCacheEnabled)
                         val effectiveCodec = if (transcodingAvailable) config.preferredCodec else "original"
-                        val showBitrateSelector = transcodingAvailable && !effectiveCodec.equals("original", ignoreCase = true)
+                        val bitrateEditable = transcodingAvailable && !effectiveCodec.equals("original", ignoreCase = true)
+                        val codecLabel = when (effectiveCodec.lowercase()) {
+                            "opus" -> "Opus"
+                            "aac" -> "AAC"
+                            "mp3" -> "MP3"
+                            else -> "Original"
+                        }
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text("Audio Codec & Bitrate", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                            Text(
-                                text = if (showBitrateSelector) {
-                                    "${effectiveCodec.uppercase()} · ${config.preferredBitrateKbps} kbps"
-                                } else {
-                                    "Original"
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                        }
-                        Row(
-                            modifier = Modifier.horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            listOf("original" to "Original", "opus" to "Opus", "aac" to "AAC", "mp3" to "MP3").forEach { (code, label) ->
-                                val chipEnabled = code == "original" || transcodingAvailable
-                                FilterChip(
-                                    selected = effectiveCodec.equals(code, ignoreCase = true),
-                                    enabled = chipEnabled,
-                                    onClick = {
-                                        if (!config.preferredCodec.equals(code, ignoreCase = true)) {
-                                            db.saveConfig(config.copy(preferredCodec = code))
-                                            notifyProviderChanged()
-                                            refreshState()
-                                        }
-                                    },
-                                    label = { Text(label) }
-                                )
-                            }
-                        }
-                        if (showBitrateSelector) {
-                            Row(
-                                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
-                                listOf(64, 96, 128, 160, 192, 256, 320).forEach { kbps ->
-                                    FilterChip(
-                                        selected = config.preferredBitrateKbps == kbps,
-                                        onClick = {
-                                            if (config.preferredBitrateKbps != kbps) {
-                                                db.saveConfig(config.copy(preferredBitrateKbps = kbps))
-                                                refreshState()
-                                            }
-                                        },
-                                        label = { Text("${kbps}k") }
-                                    )
+                                Text(
+                                    text = "Codec",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Box(modifier = Modifier.fillMaxWidth()) {
+                                    OutlinedButton(
+                                        onClick = { showCodecMenu = true },
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text("$codecLabel ▾", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                    DropdownMenu(
+                                        expanded = showCodecMenu,
+                                        onDismissRequest = { showCodecMenu = false }
+                                    ) {
+                                        listOf("original" to "Original", "opus" to "Opus", "aac" to "AAC", "mp3" to "MP3").forEach { (code, label) ->
+                                            val itemEnabled = code == "original" || transcodingAvailable
+                                            DropdownMenuItem(
+                                                text = { Text(label) },
+                                                enabled = itemEnabled,
+                                                onClick = {
+                                                    showCodecMenu = false
+                                                    if (!config.preferredCodec.equals(code, ignoreCase = true)) {
+                                                        db.saveConfig(config.copy(preferredCodec = code))
+                                                        notifyProviderChanged()
+                                                        refreshState()
+                                                    }
+                                                }
+                                            )
+                                        }
+                                    }
                                 }
                             }
-                            Text(
-                                text = formatBitrateHint(effectiveCodec, config.preferredBitrateKbps),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = "Bitrate",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Box(modifier = Modifier.fillMaxWidth()) {
+                                    OutlinedButton(
+                                        enabled = bitrateEditable,
+                                        onClick = { showBitrateMenu = true },
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text(
+                                            text = if (bitrateEditable) "${config.preferredBitrateKbps}k ▾" else "Source",
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    DropdownMenu(
+                                        expanded = showBitrateMenu,
+                                        onDismissRequest = { showBitrateMenu = false }
+                                    ) {
+                                        listOf(64, 96, 128, 160, 192, 256, 320).forEach { kbps ->
+                                            DropdownMenuItem(
+                                                text = { Text("${kbps}k · ${shortBitrateTag(effectiveCodec, kbps)}") },
+                                                onClick = {
+                                                    showBitrateMenu = false
+                                                    if (config.preferredBitrateKbps != kbps) {
+                                                        db.saveConfig(config.copy(preferredBitrateKbps = kbps))
+                                                        refreshState()
+                                                    }
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
+
                         if (!transcodingAvailable) {
                             Text(
                                 text = when {
-                                    !config.isConfigured -> "Sign in to detect Jellyfin plugin capabilities (Original audio used by default)."
-                                    config.serverMode != ServerMode.POWERFIN_PLUGIN ->
-                                        "Transcoding requires the Powerfin Jellyfin plugin (using Original in Standard API mode)."
-                                    else ->
-                                        "Transcode caching is disabled in Jellyfin plugin settings (using Original)."
+                                    !config.isConfigured -> "Sign in to enable server transcoding."
+                                    config.serverMode != ServerMode.POWERFIN_PLUGIN -> "Transcoding requires the Jellyfin plugin."
+                                    else -> "Transcoding disabled in Jellyfin plugin settings."
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -2108,10 +2218,6 @@ private fun PowerfinScreen() {
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Text(
-                        text = "Connect in Poweramp: Settings -> Library -> Music Folders -> Add folder or storage -> select Powerfin.",
-                        style = MaterialTheme.typography.bodySmall
                     )
 
                     HorizontalDivider()
@@ -2674,16 +2780,38 @@ private fun CachedTracksScreen(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
+            var showSortMenu by remember { mutableStateOf(false) }
             Row(
-                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                CachedTracksSort.entries.forEach { option ->
-                    FilterChip(
-                        selected = sort == option,
-                        onClick = { onSortChange(option) },
-                        label = { Text(option.label) }
-                    )
+                Text(
+                    text = "Cached Tracks (${tracks.size})",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Box {
+                    OutlinedButton(
+                        onClick = { showSortMenu = true },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        Text("Sort: ${sort.label} ▾", maxLines = 1, softWrap = false)
+                    }
+                    DropdownMenu(
+                        expanded = showSortMenu,
+                        onDismissRequest = { showSortMenu = false }
+                    ) {
+                        CachedTracksSort.entries.forEach { option ->
+                            DropdownMenuItem(
+                                text = { Text(option.label) },
+                                onClick = {
+                                    showSortMenu = false
+                                    onSortChange(option)
+                                }
+                            )
+                        }
+                    }
                 }
             }
 
@@ -2761,31 +2889,27 @@ private fun formatRelativeTime(epochMs: Long): String {
     }
 }
 
-private fun formatBitrateHint(codec: String, kbps: Int): String {
-    val mbPer4Min = DecimalFormat("0.0").format((kbps * 240.0) / 8_192.0)
-    val quality = when (codec.lowercase()) {
-        "opus" -> when {
-            kbps <= 64 -> "Heavy data saver"
-            kbps <= 96 -> "Mobile / Bluetooth sweet spot"
-            kbps <= 128 -> "Transparent sweet spot"
-            kbps <= 160 -> "High transparency"
-            kbps <= 192 -> "Audiophile transparent"
-            else -> "Maximum Opus bitrate"
-        }
-        "aac" -> when {
-            kbps <= 96 -> "Data saver"
-            kbps <= 128 -> "Good mobile quality"
-            kbps <= 192 -> "Transparent sweet spot"
-            else -> "High / maximum bitrate"
-        }
-        else -> when {
-            kbps <= 128 -> "Data saver"
-            kbps <= 192 -> "Standard quality"
-            kbps <= 256 -> "High quality"
-            else -> "Maximum MP3 bitrate"
-        }
+private fun shortBitrateTag(codec: String, kbps: Int): String = when (codec.lowercase()) {
+    "opus" -> when {
+        kbps <= 64 -> "Data saver"
+        kbps <= 96 -> "Mobile"
+        kbps <= 128 -> "Transparent"
+        kbps <= 160 -> "High"
+        kbps <= 192 -> "Very high"
+        else -> "Max"
     }
-    return "$quality (~$mbPer4Min MB per 4-min track; applies to newly streamed/cached songs)."
+    "aac" -> when {
+        kbps <= 96 -> "Data saver"
+        kbps <= 128 -> "Mobile"
+        kbps <= 192 -> "Transparent"
+        else -> "High"
+    }
+    else -> when {
+        kbps <= 128 -> "Data saver"
+        kbps <= 192 -> "Standard"
+        kbps <= 256 -> "High"
+        else -> "Max"
+    }
 }
 
 private fun formatBytes(bytes: Long): String {

@@ -23,18 +23,18 @@ enum class ServerMode(val wireValue: String, val label: String) {
 enum class CachePolicy(val wireValue: String, val label: String, val description: String) {
     FOREVER(
         wireValue = "forever",
-        label = "Forever (Unlimited)",
-        description = "Keep every played song permanently on disk up to your full library."
+        label = "Forever",
+        description = "Keep every played song permanently on disk."
     ),
     MAX_SIZE_MB(
         wireValue = "size_mb",
-        label = "Size Limit (MB)",
+        label = "Size Cap",
         description = "Keep offline songs up to a storage cap in MB (max 32,000 MB), evicting least-recently played tracks first."
     ),
     LAST_N_TRACKS(
         wireValue = "last_n_tracks",
-        label = "Last Played Tracks",
-        description = "Keep only the N most recently played or cached songs, clearing older ones automatically."
+        label = "Last Played",
+        description = "Keep only the N most recently played or cached songs."
     );
 
     companion object {
