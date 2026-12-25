@@ -10,6 +10,8 @@ import com.powerfin.bridge.data.CacheEvictionPreview
 import com.powerfin.bridge.data.CachePolicy
 import com.powerfin.bridge.data.CoverCacheStats
 import com.powerfin.bridge.data.PowerfinDatabase
+import com.powerfin.bridge.data.RedundantCacheStats
+import com.powerfin.bridge.data.RedundantCleanupResult
 import com.powerfin.bridge.data.ServerMode
 import com.powerfin.bridge.data.TrackEntity
 import com.powerfin.bridge.network.JellyfinApiClient
@@ -428,6 +430,83 @@ class TrackCacheManager(private val context: Context) {
         PowerampScannerHelper.notifyCacheChanged(appContext, forceRescan = true, cause = "cache_cleared")
     }
 
+    fun clearCoverCache(): Int {
+        val files = coverCacheDir.listFiles { f -> f.isFile } ?: emptyArray()
+        var deleted = 0
+        for (file in files) {
+            if (runCatching { file.delete() }.getOrDefault(false)) {
+                deleted++
+            }
+        }
+        return deleted
+    }
+
+    /**
+     * Inspects `audio_cache/` and `cover_cache/` for files that no longer belong to any track/album
+     * in the synced Jellyfin catalog, stale duplicate extensions, or abandoned `.dl`/`.part` files.
+     */
+    fun scanRedundantCache(): RedundantCacheStats {
+        val report = findRedundantFiles(
+            audioDir = audioCacheDir,
+            coverDir = coverCacheDir,
+            validTrackIds = db.getAllTrackIds(),
+            validAlbumIds = db.getAllAlbumIds(),
+            activeCachedPaths = db.getActiveCachedPaths()
+        )
+        return RedundantCacheStats(
+            redundantAudioFiles = report.audioFiles.size,
+            redundantCoverFiles = report.coverFiles.size,
+            staleTempFiles = report.tempFiles.size,
+            redundantBytes = report.totalBytes
+        )
+    }
+
+    /**
+     * Deletes all orphaned cached audio files (tracks removed from Jellyfin), orphaned album covers,
+     * duplicate stale extensions, and abandoned `.dl`/`.part` temp files.
+     */
+    fun removeRedundantCacheFiles(): RedundantCleanupResult {
+        val report = findRedundantFiles(
+            audioDir = audioCacheDir,
+            coverDir = coverCacheDir,
+            validTrackIds = db.getAllTrackIds(),
+            validAlbumIds = db.getAllAlbumIds(),
+            activeCachedPaths = db.getActiveCachedPaths()
+        )
+        var removedAudio = 0
+        var removedCovers = 0
+        var removedTemp = 0
+        var freedBytes = 0L
+
+        for (file in report.audioFiles) {
+            val size = file.length()
+            if (runCatching { file.delete() }.getOrDefault(false)) {
+                removedAudio++
+                freedBytes += size
+            }
+        }
+        for (file in report.coverFiles) {
+            val size = file.length()
+            if (runCatching { file.delete() }.getOrDefault(false)) {
+                removedCovers++
+                freedBytes += size
+            }
+        }
+        for (file in report.tempFiles) {
+            val size = file.length()
+            if (runCatching { file.delete() }.getOrDefault(false)) {
+                removedTemp++
+                freedBytes += size
+            }
+        }
+        return RedundantCleanupResult(
+            removedAudioFiles = removedAudio,
+            removedCoverFiles = removedCovers,
+            removedTempFiles = removedTemp,
+            freedBytes = freedBytes
+        )
+    }
+
     fun createStreamingPartFile(config: AppConfig, track: TrackEntity, upstreamMimeType: String? = null): File {
         val ext = resolveCacheExtension(config, track, upstreamMimeType)
         return File(audioCacheDir, "${track.id}.$ext.${System.nanoTime()}.part")
@@ -499,15 +578,101 @@ class TrackCacheManager(private val context: Context) {
             return track.container.lowercase().ifBlank { "mp3" }
         }
         return when (config.preferredCodec.lowercase()) {
-            "opus" -> "opus"
+            "opus" -> "m4a"
             "aac" -> "m4a"
             "mp3" -> "mp3"
             else -> track.container.lowercase().ifBlank { "mp3" }
         }
     }
 
+    internal data class RedundantFilesScan(
+        val audioFiles: List<File>,
+        val coverFiles: List<File>,
+        val tempFiles: List<File>,
+        val totalBytes: Long
+    )
+
     companion object {
         private val backgroundExecutor: ExecutorService by lazy { Executors.newCachedThreadPool() }
+        private const val STALE_TEMP_AGE_MS = 10L * 60L * 1000L
+
+        /**
+         * Pure filesystem orphan detector (JVM unit-testable without Android Context).
+         */
+        internal fun findRedundantFiles(
+            audioDir: File,
+            coverDir: File,
+            validTrackIds: Set<String>,
+            validAlbumIds: Set<String>,
+            activeCachedPaths: Set<String>,
+            nowMs: Long = System.currentTimeMillis()
+        ): RedundantFilesScan {
+            val orphanAudio = ArrayList<File>()
+            val orphanCovers = ArrayList<File>()
+            val staleTemps = ArrayList<File>()
+            var totalBytes = 0L
+
+            val activeCanonical = activeCachedPaths.mapTo(HashSet()) { File(it).name }
+
+            audioDir.listFiles()?.filter { it.isFile }?.forEach { file ->
+                val name = file.name
+                val isTemp = name.endsWith(".part", ignoreCase = true) ||
+                    name.endsWith(".dl", ignoreCase = true) ||
+                    name.endsWith(".tmp", ignoreCase = true)
+                if (isTemp) {
+                    val ageMs = (nowMs - file.lastModified()).coerceAtLeast(0L)
+                    if (ageMs >= STALE_TEMP_AGE_MS) {
+                        staleTemps.add(file)
+                        totalBytes += file.length()
+                    }
+                    return@forEach
+                }
+
+                val trackId = name.substringBefore('.')
+                val isMissingFromCatalog = trackId.isBlank() || trackId !in validTrackIds
+                // If track still exists AND has an active cached file under a different extension, this file is redundant
+                val isSupersededDuplicate = !isMissingFromCatalog &&
+                    activeCanonical.any { it.startsWith("$trackId.") } &&
+                    name !in activeCanonical
+
+                if (isMissingFromCatalog || isSupersededDuplicate) {
+                    orphanAudio.add(file)
+                    totalBytes += file.length()
+                }
+            }
+
+            coverDir.listFiles()?.filter { it.isFile }?.forEach { file ->
+                val name = file.name
+                if (name.endsWith(".tmp", ignoreCase = true)) {
+                    val ageMs = (nowMs - file.lastModified()).coerceAtLeast(0L)
+                    if (ageMs >= STALE_TEMP_AGE_MS) {
+                        staleTemps.add(file)
+                        totalBytes += file.length()
+                    }
+                    return@forEach
+                }
+                if (!name.endsWith(".jpg", ignoreCase = true)) return@forEach
+
+                val stem = name.removeSuffix(".jpg")
+                val orphan = if (stem.startsWith("track_")) {
+                    val trackId = stem.removePrefix("track_")
+                    trackId.isBlank() || trackId !in validTrackIds
+                } else {
+                    stem.isBlank() || stem !in validAlbumIds
+                }
+                if (orphan) {
+                    orphanCovers.add(file)
+                    totalBytes += file.length()
+                }
+            }
+
+            return RedundantFilesScan(
+                audioFiles = orphanAudio,
+                coverFiles = orphanCovers,
+                tempFiles = staleTemps,
+                totalBytes = totalBytes
+            )
+        }
 
         /**
          * Determines the exact `cached_codec` tag stored alongside a cached file:

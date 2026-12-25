@@ -207,6 +207,28 @@ public sealed class TranscodeCacheService
         }
     }
 
+    /// <summary>
+    /// Deletes any server-side transcoded cache files belonging to a removed Jellyfin item.
+    /// </summary>
+    public int DeleteTranscodesForItem(Guid itemId)
+    {
+        var dir = new DirectoryInfo(Path.Combine(GetCacheRoot(), "transcodes"));
+        if (!dir.Exists)
+        {
+            return 0;
+        }
+
+        int deleted = 0;
+        var prefix = $"{itemId:N}_";
+        foreach (var file in dir.GetFiles($"{prefix}*"))
+        {
+            TryDelete(file.FullName);
+            deleted++;
+        }
+
+        return deleted;
+    }
+
     private void EnforceTranscodeCacheCap()
     {
         int maxGb = Plugin.Instance?.Configuration.MaxTranscodeCacheGb ?? 20;

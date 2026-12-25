@@ -477,6 +477,57 @@ class PowerfinDatabase private constructor(context: Context) :
     fun getCacheStateModifiedMs(): Long =
         getSetting(KEY_CACHE_STATE_MODIFIED_MS, "0").toLongOrNull() ?: 0L
 
+    fun getOrCreateLoopbackToken(): String {
+        val existing = getSetting(KEY_LOOPBACK_AUTH_TOKEN, "").trim()
+        if (existing.length >= 16) return existing
+        val generated = UUID.randomUUID().toString().replace("-", "")
+        putSetting(KEY_LOOPBACK_AUTH_TOKEN, generated)
+        return generated
+    }
+
+    fun getPreferredLoopbackPort(): Int =
+        getSetting(KEY_LOOPBACK_PORT, "0").toIntOrNull() ?: 0
+
+    fun savePreferredLoopbackPort(port: Int) {
+        if (port in 1024..65535) {
+            putSetting(KEY_LOOPBACK_PORT, port.toString())
+        }
+    }
+
+    fun getAllTrackIds(): Set<String> {
+        val ids = HashSet<String>()
+        readableDatabase.rawQuery("SELECT id FROM tracks", null).use { c ->
+            while (c.moveToNext()) ids.add(c.getString(0))
+        }
+        return ids
+    }
+
+    fun getAllAlbumIds(): Set<String> {
+        val ids = HashSet<String>()
+        readableDatabase.rawQuery("SELECT DISTINCT album_id FROM tracks WHERE album_id != ''", null).use { c ->
+            while (c.moveToNext()) ids.add(c.getString(0))
+        }
+        return ids
+    }
+
+    fun getActiveCachedPaths(): Set<String> {
+        val paths = HashSet<String>()
+        readableDatabase.rawQuery(
+            "SELECT cached_path FROM tracks WHERE is_cached = 1 AND cached_path IS NOT NULL AND cached_path != ''",
+            null
+        ).use { c ->
+            while (c.moveToNext()) paths.add(c.getString(0))
+        }
+        return paths
+    }
+
+    fun bumpAllTrackModifiedTimestamps(nowMs: Long = System.currentTimeMillis()) {
+        val cv = ContentValues().apply {
+            put("modified_ms", nowMs)
+        }
+        writableDatabase.update("tracks", cv, null, null)
+    }
+
     fun getUncachedTrackIds(limit: Int = 10_000): List<String> {
         val list = ArrayList<String>()
         readableDatabase.rawQuery(
@@ -628,6 +679,8 @@ class PowerfinDatabase private constructor(context: Context) :
         private const val DB_NAME = "powerfin_catalog.db"
         private const val DB_VERSION = 4
         private const val KEY_CACHE_STATE_MODIFIED_MS = "runtime_cache_state_modified_ms"
+        private const val KEY_LOOPBACK_AUTH_TOKEN = "runtime_loopback_auth_token"
+        private const val KEY_LOOPBACK_PORT = "runtime_loopback_port"
 
         @Volatile
         private var instance: PowerfinDatabase? = null

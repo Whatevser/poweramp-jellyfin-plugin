@@ -348,6 +348,17 @@ object SettingsSchema {
             write = { cfg, v -> cfg.copy(useProxyForUpdates = v.equals("true", ignoreCase = true)) }
         ),
 
+        // --- Poweramp Display Compatibility ---
+        SettingSpec(
+            propertyName = "cleanTrackDisplayNames",
+            dbKey = "clean_track_display_names",
+            backupKey = "cleanTrackDisplayNames",
+            defaultValue = "false",
+            backupPolicy = BackupPolicy.INCLUDE,
+            read = { it.cleanTrackDisplayNames.toString() },
+            write = { cfg, v -> cfg.copy(cleanTrackDisplayNames = v.equals("true", ignoreCase = true)) }
+        ),
+
         // --- Sync Runtime Metadata ---
         SettingSpec(
             propertyName = "lastSyncCursor",

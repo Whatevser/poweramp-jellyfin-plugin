@@ -19,19 +19,23 @@ public sealed class PowerfinIndexService
     private readonly ILibraryManager _libraryManager;
     private readonly IUserManager _userManager;
     private readonly IUserDataManager _userDataManager;
+    private readonly TranscodeCacheService _transcodeCache;
     private readonly ILogger<PowerfinIndexService> _logger;
 
+    private readonly DateTime _serverStartedUtc = DateTime.UtcNow;
     private readonly ConcurrentDictionary<Guid, DateTime> _deletedSince = new();
 
     public PowerfinIndexService(
         ILibraryManager libraryManager,
         IUserManager userManager,
         IUserDataManager userDataManager,
+        TranscodeCacheService transcodeCache,
         ILogger<PowerfinIndexService> logger)
     {
         _libraryManager = libraryManager;
         _userManager = userManager;
         _userDataManager = userDataManager;
+        _transcodeCache = transcodeCache;
         _logger = logger;
     }
 
@@ -48,6 +52,11 @@ public sealed class PowerfinIndexService
         if (item is Audio)
         {
             _deletedSince[item.Id] = DateTime.UtcNow;
+            var removed = _transcodeCache.DeleteTranscodesForItem(item.Id);
+            if (removed > 0)
+            {
+                _logger.LogInformation("Powerfin cleaned {Count} server transcode cache file(s) for removed item {ItemId}.", removed, item.Id);
+            }
         }
     }
 
@@ -62,7 +71,9 @@ public sealed class PowerfinIndexService
 
         var allAudio = _libraryManager.GetItemList(query);
         var nowUtc = DateTime.UtcNow;
-        bool isFull = sinceUtc is null;
+        // _deletedSince is tracked in memory; if Jellyfin restarted since the client's last cursor,
+        // automatically return a full snapshot so clients reconcile and purge deleted tracks reliably.
+        bool isFull = sinceUtc is null || sinceUtc.Value < _serverStartedUtc;
         var tracks = new List<PowerfinTrackDto>(isFull ? allAudio.Count : 64);
 
         foreach (var baseItem in allAudio)

@@ -16,6 +16,7 @@ import java.io.InputStreamReader
 import java.io.OutputStream
 import java.io.RandomAccessFile
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLDecoder
@@ -28,25 +29,26 @@ import java.util.concurrent.Executors
  * Poweramp Dynamic URLs:
  *
  * 1. Cached locally on phone -> serves straight from disk with exact Content-Length, HTTP 206
- *    byte ranges, and accurate MIME type derived from the cached file (100% offline!).
+ *    byte ranges, HTTP/1.1 Keep-Alive, and accurate MIME type (100% offline).
  * 2. Uncached on phone -> launches ONE shared background download ([ActivePhoneDownload]) via
  *    Powerfin's [JellyfinApiClient.httpClientFor] (supporting HTTP/HTTPS Forward Proxies with
  *    Basic Auth, Reverse Proxies with Basic Auth + custom headers, TLS SNI, and connection pooling).
- *    - When Poweramp's Ogg/Opus/MP4 demuxer closes socket #1 early to probe the tail and fires
- *      rapid sequential Range requests, the background download is NOT canceled:
- *      * Reads within/near already-downloaded bytes are served locally at ~0.1 ms (zero proxy RTTs).
- *      * Small tail probes (last <=256 KB) or far-ahead seeks in large lossless files use a fast
- *        upstream Range request so open & seek stay instant while the 1x cache download completes.
- *    - Always returns exact Content-Length + Accept-Ranges: bytes + HTTP 206 so Poweramp's seekbar
- *      works reliably from second 0 without skipping tracks.
+ *    - Automatically resumes truncated upstream downloads via `Range: bytes=<written>-` up to
+ *      [MAX_UPSTREAM_RESUME_RETRIES] times so proxy/network hiccups near track end never clip
+ *      the last 5-10 seconds of audio.
+ *    - Persists loopback auth token & preferred port across `:provider` restarts so Poweramp's
+ *      FFmpeg HTTP reconnect (`Range:` resume) can recover seamlessly if Android restarts `:provider`.
+ *    - Records lightweight transfer diagnostics in [PlaybackTraceStore] for zero-overhead debugging.
  */
 class LocalCachedAudioServer(
     private val db: PowerfinDatabase,
     private val cacheManager: TrackCacheManager,
-    private val api: JellyfinApiClient = JellyfinApiClient()
+    private val api: JellyfinApiClient = JellyfinApiClient(),
+    private val traceStore: PlaybackTraceStore? = null
 ) {
-    private val authToken: String = ByteArray(16).also { SecureRandom().nextBytes(it) }
-        .joinToString("") { "%02x".format(it) }
+    private val authToken: String = runCatching { db.getOrCreateLoopbackToken() }.getOrElse {
+        ByteArray(16).also { SecureRandom().nextBytes(it) }.joinToString("") { "%02x".format(it) }
+    }
 
     private val workerPool = Executors.newCachedThreadPool()
     private val sessionsLock = Any()
@@ -64,9 +66,34 @@ class LocalCachedAudioServer(
         if (existing != null && !existing.isClosed && port > 0) {
             return port
         }
-        val socket = ServerSocket(0, 64, InetAddress.getByName("127.0.0.1"))
+
+        val loopback = InetAddress.getByName("127.0.0.1")
+        val savedPort = runCatching { db.getPreferredLoopbackPort() }.getOrDefault(0)
+        val candidates = buildList {
+            if (savedPort in 1024..65535) add(savedPort)
+            if (DEFAULT_PREFERRED_PORT != savedPort) add(DEFAULT_PREFERRED_PORT)
+            add(0) // Ephemeral OS-assigned fallback
+        }
+
+        var boundSocket: ServerSocket? = null
+        for (candidate in candidates) {
+            val attempt = runCatching {
+                ServerSocket().apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(loopback, candidate), 64)
+                }
+            }.getOrNull()
+            if (attempt != null) {
+                boundSocket = attempt
+                break
+            }
+        }
+
+        val socket = boundSocket ?: ServerSocket(0, 64, loopback)
         serverSocket = socket
         port = socket.localPort
+        runCatching { db.savePreferredLoopbackPort(port) }
+        traceStore?.append("PROVIDER_STARTED port=$port")
         workerPool.execute { acceptLoop(socket) }
         return port
     }
@@ -92,72 +119,120 @@ class LocalCachedAudioServer(
     private fun handleClient(socket: Socket) {
         socket.use { s ->
             runCatching {
-                s.soTimeout = 30_000
                 s.tcpNoDelay = true
+                runCatching { s.sendBufferSize = SOCKET_SEND_BUFFER_BYTES }
                 val reader = BufferedReader(InputStreamReader(s.getInputStream(), Charsets.ISO_8859_1))
                 val out = s.getOutputStream()
 
-                val requestLine = reader.readLine() ?: return
-                val parts = requestLine.split(' ')
-                if (parts.size < 2) {
-                    writeSimpleResponse(out, 400, "Bad Request")
-                    return
-                }
-                val method = parts[0].uppercase()
-                val rawTarget = parts[1]
-                if (method != "GET" && method != "HEAD") {
-                    writeSimpleResponse(out, 405, "Method Not Allowed")
-                    return
-                }
+                var requestsHandled = 0
+                while (requestsHandled < MAX_KEEPALIVE_REQUESTS) {
+                    s.soTimeout = KEEPALIVE_IDLE_TIMEOUT_MS
+                    val requestLine = try {
+                        reader.readLine()
+                    } catch (_: IOException) {
+                        null
+                    } ?: break
 
-                var rangeHeader: String? = null
-                while (true) {
-                    val line = reader.readLine() ?: break
-                    if (line.isEmpty()) break
-                    if (line.startsWith("Range:", ignoreCase = true)) {
-                        rangeHeader = line.substringAfter(':').trim()
+                    if (requestLine.isBlank()) continue
+                    requestsHandled++
+
+                    val parts = requestLine.split(' ')
+                    if (parts.size < 2) {
+                        writeSimpleResponse(out, 400, "Bad Request", keepAlive = false)
+                        break
                     }
-                }
-
-                val pathPart = rawTarget.substringBefore('?')
-                val queryPart = rawTarget.substringAfter('?', "")
-                val token = queryPart.split('&')
-                    .mapNotNull { kv ->
-                        val idx = kv.indexOf('=')
-                        if (idx > 0) kv.substring(0, idx) to kv.substring(idx + 1) else null
+                    val method = parts[0].uppercase()
+                    val rawTarget = parts[1]
+                    val httpVersion = parts.getOrNull(2)?.uppercase() ?: "HTTP/1.1"
+                    if (method != "GET" && method != "HEAD") {
+                        writeSimpleResponse(out, 405, "Method Not Allowed", keepAlive = false)
+                        break
                     }
-                    .firstOrNull { it.first == "t" }?.second
 
-                if (token != authToken || !pathPart.startsWith("/track/")) {
-                    writeSimpleResponse(out, 403, "Forbidden")
-                    return
+                    var rangeHeader: String? = null
+                    var connectionHeader: String? = null
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.isEmpty()) break
+                        when {
+                            line.startsWith("Range:", ignoreCase = true) ->
+                                rangeHeader = line.substringAfter(':').trim()
+                            line.startsWith("Connection:", ignoreCase = true) ->
+                                connectionHeader = line.substringAfter(':').trim()
+                        }
+                    }
+
+                    val clientWantsKeepAlive = when {
+                        connectionHeader.equals("close", ignoreCase = true) -> false
+                        connectionHeader.equals("keep-alive", ignoreCase = true) -> true
+                        else -> httpVersion == "HTTP/1.1"
+                    }
+                    val allowKeepAlive = clientWantsKeepAlive && requestsHandled < MAX_KEEPALIVE_REQUESTS
+
+                    val pathPart = rawTarget.substringBefore('?')
+                    val queryPart = rawTarget.substringAfter('?', "")
+                    val token = queryPart.split('&')
+                        .mapNotNull { kv ->
+                            val idx = kv.indexOf('=')
+                            if (idx > 0) kv.substring(0, idx) to kv.substring(idx + 1) else null
+                        }
+                        .firstOrNull { it.first == "t" }?.second
+
+                    if (token != authToken || !pathPart.startsWith("/track/")) {
+                        writeSimpleResponse(out, 403, "Forbidden", keepAlive = false)
+                        break
+                    }
+
+                    val trackId = URLDecoder.decode(pathPart.removePrefix("/track/"), "UTF-8")
+                    val track = db.getTrackById(trackId)
+                    if (track == null) {
+                        writeSimpleResponse(out, 404, "Not Found", keepAlive = allowKeepAlive)
+                        if (!allowKeepAlive) break
+                        continue
+                    }
+
+                    // 1. Offline-first fast path: serve from local cache with exact MIME & HTTP 206 ranges.
+                    val cachedFile = cacheManager.getCachedAudioFile(track)
+                    if (cachedFile != null && cachedFile.exists() && cachedFile.length() > 0L) {
+                        db.touchTrackAccess(track.id)
+                        val mimeType = TrackCacheManager.resolveMimeTypeForFile(cachedFile, track.mimeType)
+                        s.soTimeout = 0
+                        val canContinue = serveFile(
+                            out = out,
+                            track = track,
+                            file = cachedFile,
+                            mimeType = mimeType,
+                            rangeHeader = rangeHeader,
+                            headOnly = method == "HEAD",
+                            keepAlive = allowKeepAlive
+                        )
+                        if (!canContinue || !allowKeepAlive) break
+                        continue
+                    }
+
+                    // 2. Online shared single-pass download + seekable byte-range serving path.
+                    val config = db.loadConfig()
+                    if (!config.isConfigured || !cacheManager.isNetworkAvailable()) {
+                        writeSimpleResponse(out, 503, "Service Unavailable", keepAlive = false)
+                        traceStore?.append("OFFLINE \"${shortTitle(track)}\" 503")
+                        break
+                    }
+
+                    s.soTimeout = 0
+                    val canContinue = serveFromSharedDownload(
+                        out = out,
+                        config = config,
+                        track = track,
+                        rangeHeader = rangeHeader,
+                        headOnly = method == "HEAD",
+                        keepAlive = allowKeepAlive
+                    )
+                    if (!canContinue || !allowKeepAlive) break
                 }
 
-                val trackId = URLDecoder.decode(pathPart.removePrefix("/track/"), "UTF-8")
-                val track = db.getTrackById(trackId)
-                if (track == null) {
-                    writeSimpleResponse(out, 404, "Not Found")
-                    return
-                }
-
-                // 1. Offline-first fast path: serve from local cache with exact MIME & HTTP 206 ranges.
-                val cachedFile = cacheManager.getCachedAudioFile(track)
-                if (cachedFile != null && cachedFile.exists() && cachedFile.length() > 0L) {
-                    db.touchTrackAccess(track.id)
-                    val mimeType = TrackCacheManager.resolveMimeTypeForFile(cachedFile, track.mimeType)
-                    serveFile(out, cachedFile, mimeType, rangeHeader, method == "HEAD")
-                    return
-                }
-
-                // 2. Online shared single-pass download + seekable byte-range serving path.
-                val config = db.loadConfig()
-                if (!config.isConfigured || !cacheManager.isNetworkAvailable()) {
-                    writeSimpleResponse(out, 503, "Service Unavailable")
-                    return
-                }
-
-                s.soTimeout = 0
-                serveFromSharedDownload(out, config, track, rangeHeader, headOnly = method == "HEAD")
+                // Graceful TCP FIN flush so loopback clients always drain buffered tail bytes cleanly.
+                runCatching { out.flush() }
+                runCatching { s.shutdownOutput() }
             }
         }
     }
@@ -190,50 +265,54 @@ class LocalCachedAudioServer(
         config: AppConfig,
         track: TrackEntity,
         rangeHeader: String?,
-        headOnly: Boolean
-    ) {
+        headOnly: Boolean,
+        keepAlive: Boolean
+    ): Boolean {
+        val startedMs = System.currentTimeMillis()
         val session = getOrStartDownload(config, track)
         session.acquireReader()
         try {
             if (!session.awaitHeaders(HEADER_WAIT_TIMEOUT_MS)) {
                 val code = session.errorHttpCode.takeIf { it in 400..599 } ?: 502
-                writeSimpleResponse(out, code, session.errorMessage.ifBlank { "Bad Gateway" })
-                return
+                writeSimpleResponse(out, code, session.errorMessage.ifBlank { "Bad Gateway" }, keepAlive = false)
+                traceStore?.append(
+                    "STREAM \"${shortTitle(track)}\" HEADERS_FAIL code=$code ${System.currentTimeMillis() - startedMs}ms"
+                )
+                return false
             }
 
             // If download already committed to disk while we waited, serve directly from final file.
             session.finalCommittedFile()?.let { committed ->
                 if (committed.exists() && committed.length() > 0L) {
-                    serveFile(out, committed, session.resolvedMimeType, rangeHeader, headOnly)
-                    return
+                    return serveFile(out, track, committed, session.resolvedMimeType, rangeHeader, headOnly, keepAlive)
                 }
             }
 
             val totalLen = session.totalBytes
             if (totalLen <= 0L) {
-                // Unknown upstream Content-Length fallback (e.g. non-standard proxy): wait for completion
-                // so Poweramp still receives exact Content-Length + Accept-Ranges: bytes.
                 if (session.awaitCompleted(COMPLETE_WAIT_TIMEOUT_MS)) {
                     val file = session.currentReadableFile()
                     if (file != null && file.exists() && file.length() > 0L) {
-                        serveFile(out, file, session.resolvedMimeType, rangeHeader, headOnly)
-                        return
+                        return serveFile(out, track, file, session.resolvedMimeType, rangeHeader, headOnly, keepAlive)
                     }
                 }
-                writeSimpleResponse(out, 502, "Upstream Length Unavailable")
-                return
+                writeSimpleResponse(out, 502, "Upstream Length Unavailable", keepAlive = false)
+                traceStore?.append(
+                    "STREAM \"${shortTitle(track)}\" NO_LENGTH ${System.currentTimeMillis() - startedMs}ms"
+                )
+                return false
             }
 
             val range = parseByteRange(rangeHeader, totalLen)
             if (range == null) {
-                write416(out, totalLen)
-                return
+                write416(out, totalLen, keepAlive = keepAlive)
+                return keepAlive
             }
 
             if (headOnly) {
-                writeRangeHeaders(out, session.resolvedMimeType, range, totalLen)
+                writeRangeHeaders(out, session.resolvedMimeType, range, totalLen, keepAlive = keepAlive)
                 out.flush()
-                return
+                return keepAlive
             }
 
             val downloadedNow = session.downloadedBytes
@@ -242,30 +321,51 @@ class LocalCachedAudioServer(
             val isFarAheadSeek = range.start > downloadedNow + FAR_SEEK_AHEAD_THRESHOLD_BYTES
 
             if (isSmallTailProbe || isFarAheadSeek) {
-                // Fast-path: relay just this single Range slice upstream so Ogg tail probes (~64 KB)
-                // and far-ahead seeks in huge FLACs return in ~100 ms while ActivePhoneDownload finishes
-                // the single 1x cache download uninterrupted in the background.
-                proxyDirectUpstreamRange(out, config, track, range, totalLen, session.resolvedMimeType)
-                return
+                return proxyDirectUpstreamRange(
+                    out = out,
+                    config = config,
+                    track = track,
+                    range = range,
+                    expectedTotal = totalLen,
+                    fallbackMime = session.resolvedMimeType,
+                    keepAlive = keepAlive
+                )
             }
 
             // Serve directly from ActivePhoneDownload's growing local file (zero extra proxy traffic!).
-            writeRangeHeaders(out, session.resolvedMimeType, range, totalLen)
+            writeRangeHeaders(out, session.resolvedMimeType, range, totalLen, keepAlive = keepAlive)
             out.flush()
-            streamFromSessionFile(out, session, range.start, range.contentLength)
+            val result = streamFromSessionFile(out, session, range.start, range.contentLength)
+            val elapsed = System.currentTimeMillis() - startedMs
+            val outcome = when {
+                result.bytesSent == range.contentLength -> "OK"
+                result.clientClosed -> "CLIENT_CLOSED"
+                else -> "TRUNCATED"
+            }
+            traceStore?.append(
+                "STREAM \"${shortTitle(track)}\" range=${range.start}-${range.end}/$totalLen " +
+                    "sent=${result.bytesSent}/${range.contentLength} retries=${session.resumeRetries} ${elapsed}ms $outcome"
+            )
+            return result.bytesSent == range.contentLength && !result.clientClosed
         } finally {
             session.releaseReader()
         }
     }
+
+    private data class StreamTransferResult(
+        val bytesSent: Long,
+        val clientClosed: Boolean
+    )
 
     private fun streamFromSessionFile(
         out: OutputStream,
         session: ActivePhoneDownload,
         startOffset: Long,
         lengthToSend: Long
-    ) {
+    ): StreamTransferResult {
         var pos = startOffset
         var remaining = lengthToSend
+        var totalSent = 0L
         val buf = ByteArray(STREAM_BUFFER_BYTES)
         var raf: RandomAccessFile? = null
         var openedFile: File? = null
@@ -309,10 +409,13 @@ class LocalCachedAudioServer(
                 }
                 pos += n.toLong()
                 remaining -= n.toLong()
+                totalSent += n.toLong()
             }
             out.flush()
+            return StreamTransferResult(bytesSent = totalSent, clientClosed = false)
         } catch (_: IOException) {
             // Poweramp closed socket (e.g. seek reconnect or track skip); background download continues cleanly.
+            return StreamTransferResult(bytesSent = totalSent, clientClosed = true)
         } finally {
             runCatching { raf?.close() }
         }
@@ -333,26 +436,30 @@ class LocalCachedAudioServer(
         track: TrackEntity,
         range: ByteRange,
         expectedTotal: Long,
-        fallbackMime: String
-    ) {
+        fallbackMime: String,
+        keepAlive: Boolean
+    ): Boolean {
+        val startedMs = System.currentTimeMillis()
         val rangeSpec = "bytes=${range.start}-${range.end}"
         val request = api.buildAudioRequest(config, track, rangeHeader = rangeSpec)
         val call = api.httpClientFor(config).newCall(request)
         var headersSent = false
+        var totalSent = 0L
 
         try {
             call.execute().use { resp ->
                 if (!resp.isSuccessful) {
                     if (resp.code == 416) {
-                        write416(out, expectedTotal)
+                        write416(out, expectedTotal, keepAlive = keepAlive)
+                        return keepAlive
                     } else {
-                        writeSimpleResponse(out, resp.code, resp.message.ifBlank { "Upstream Error" })
+                        writeSimpleResponse(out, resp.code, resp.message.ifBlank { "Upstream Error" }, keepAlive = false)
+                        return false
                     }
-                    return
                 }
                 val body = resp.body ?: run {
-                    writeSimpleResponse(out, 502, "Empty Upstream Body")
-                    return
+                    writeSimpleResponse(out, 502, "Empty Upstream Body", keepAlive = false)
+                    return false
                 }
                 val mime = resp.header("Content-Type")
                     ?.substringBefore(';')
@@ -360,23 +467,13 @@ class LocalCachedAudioServer(
                     ?.takeIf { it.isNotBlank() }
                     ?: fallbackMime
 
-                val upstreamLen = body.contentLength()
-                val effectiveRange = if (resp.code == 206 && upstreamLen > 0L && upstreamLen == range.contentLength) {
-                    range
-                } else if (resp.code == 200 && upstreamLen == expectedTotal) {
-                    // Server ignored Range and sent full file from 0; skip to requested range.start
-                    range
-                } else {
-                    range
-                }
-
-                writeRangeHeaders(out, mime, effectiveRange, expectedTotal)
+                writeRangeHeaders(out, mime, range, expectedTotal, keepAlive = keepAlive)
                 out.flush()
                 headersSent = true
 
                 val input = body.byteStream()
-                if (resp.code == 200 && effectiveRange.start > 0L) {
-                    var toSkip = effectiveRange.start
+                if (resp.code == 200 && range.start > 0L) {
+                    var toSkip = range.start
                     val skipBuf = ByteArray(16 * 1024)
                     while (toSkip > 0L) {
                         val s = input.read(skipBuf, 0, minOf(skipBuf.size.toLong(), toSkip).toInt())
@@ -386,7 +483,7 @@ class LocalCachedAudioServer(
                 }
 
                 val buf = ByteArray(STREAM_BUFFER_BYTES)
-                var remaining = effectiveRange.contentLength
+                var remaining = range.contentLength
                 var flushedFirst = false
                 while (remaining > 0L) {
                     val toRead = minOf(buf.size.toLong(), remaining).toInt()
@@ -400,55 +497,103 @@ class LocalCachedAudioServer(
                         }
                     } catch (_: IOException) {
                         call.cancel()
-                        return
+                        traceStore?.append(
+                            "RANGE_PROXY \"${shortTitle(track)}\" range=${range.start}-${range.end}/$expectedTotal " +
+                                "sent=$totalSent/${range.contentLength} ${System.currentTimeMillis() - startedMs}ms CLIENT_CLOSED"
+                        )
+                        return false
                     }
                     remaining -= n.toLong()
+                    totalSent += n.toLong()
                 }
                 runCatching { out.flush() }
+                val outcome = if (totalSent == range.contentLength) "OK" else "TRUNCATED"
+                traceStore?.append(
+                    "RANGE_PROXY \"${shortTitle(track)}\" range=${range.start}-${range.end}/$expectedTotal " +
+                        "sent=$totalSent/${range.contentLength} ${System.currentTimeMillis() - startedMs}ms $outcome"
+                )
+                return totalSent == range.contentLength
             }
         } catch (_: Exception) {
             if (!headersSent) {
-                runCatching { writeSimpleResponse(out, 502, "Bad Gateway") }
+                runCatching { writeSimpleResponse(out, 502, "Bad Gateway", keepAlive = false) }
             }
+            traceStore?.append(
+                "RANGE_PROXY \"${shortTitle(track)}\" range=${range.start}-${range.end}/$expectedTotal " +
+                    "sent=$totalSent/${range.contentLength} ${System.currentTimeMillis() - startedMs}ms ERROR"
+            )
+            return false
         }
     }
 
     private fun serveFile(
         out: OutputStream,
+        track: TrackEntity,
         file: File,
         mimeType: String,
         rangeHeader: String?,
-        headOnly: Boolean
-    ) {
+        headOnly: Boolean,
+        keepAlive: Boolean
+    ): Boolean {
+        val startedMs = System.currentTimeMillis()
         val totalLen = file.length()
         val range = parseByteRange(rangeHeader, totalLen)
         if (range == null) {
-            write416(out, totalLen)
-            return
+            write416(out, totalLen, keepAlive = keepAlive)
+            return keepAlive
         }
 
-        writeRangeHeaders(out, mimeType, range, totalLen)
+        writeRangeHeaders(out, mimeType, range, totalLen, keepAlive = keepAlive)
         if (headOnly) {
             out.flush()
-            return
+            return keepAlive
         }
 
-        RandomAccessFile(file, "r").use { raf ->
-            raf.seek(range.start)
-            val buf = ByteArray(64 * 1024)
-            var remaining = range.contentLength
-            while (remaining > 0L) {
-                val toRead = minOf(buf.size.toLong(), remaining).toInt()
-                val read = raf.read(buf, 0, toRead)
-                if (read <= 0) break
-                out.write(buf, 0, read)
-                remaining -= read.toLong()
+        var totalSent = 0L
+        var clientClosed = false
+        try {
+            RandomAccessFile(file, "r").use { raf ->
+                raf.seek(range.start)
+                val buf = ByteArray(64 * 1024)
+                var remaining = range.contentLength
+                while (remaining > 0L) {
+                    val toRead = minOf(buf.size.toLong(), remaining).toInt()
+                    val read = raf.read(buf, 0, toRead)
+                    if (read <= 0) break
+                    out.write(buf, 0, read)
+                    remaining -= read.toLong()
+                    totalSent += read.toLong()
+                }
             }
+            out.flush()
+        } catch (_: IOException) {
+            clientClosed = true
         }
-        out.flush()
+
+        val elapsed = System.currentTimeMillis() - startedMs
+        // Skip logging tiny probe reads that succeeded cleanly unless it was a full/significant transfer or truncated
+        val isSignificant = range.contentLength >= 64 * 1024L || totalSent < range.contentLength
+        if (isSignificant) {
+            val outcome = when {
+                totalSent == range.contentLength -> "OK"
+                clientClosed -> "CLIENT_CLOSED"
+                else -> "TRUNCATED"
+            }
+            traceStore?.append(
+                "CACHED \"${shortTitle(track)}\" range=${range.start}-${range.end}/$totalLen " +
+                    "sent=$totalSent/${range.contentLength} ${elapsed}ms $outcome"
+            )
+        }
+        return totalSent == range.contentLength && !clientClosed
     }
 
-    private fun writeRangeHeaders(out: OutputStream, mimeType: String, range: ByteRange, totalLen: Long) {
+    private fun writeRangeHeaders(
+        out: OutputStream,
+        mimeType: String,
+        range: ByteRange,
+        totalLen: Long,
+        keepAlive: Boolean
+    ) {
         val statusLine = if (range.isPartial) "HTTP/1.1 206 Partial Content" else "HTTP/1.1 200 OK"
         val headers = buildString {
             append("$statusLine\r\n")
@@ -458,24 +603,31 @@ class LocalCachedAudioServer(
             if (range.isPartial) {
                 append("Content-Range: bytes ${range.start}-${range.end}/$totalLen\r\n")
             }
-            append("Connection: close\r\n\r\n")
+            if (keepAlive) {
+                append("Connection: keep-alive\r\n")
+                append("Keep-Alive: timeout=30, max=$MAX_KEEPALIVE_REQUESTS\r\n\r\n")
+            } else {
+                append("Connection: close\r\n\r\n")
+            }
         }
         out.write(headers.toByteArray(Charsets.ISO_8859_1))
     }
 
-    private fun write416(out: OutputStream, totalLen: Long) {
+    private fun write416(out: OutputStream, totalLen: Long, keepAlive: Boolean) {
+        val conn = if (keepAlive) "keep-alive" else "close"
         val headers = buildString {
             append("HTTP/1.1 416 Range Not Satisfiable\r\n")
             append("Content-Range: bytes */$totalLen\r\n")
             append("Content-Length: 0\r\n")
-            append("Connection: close\r\n\r\n")
+            append("Connection: $conn\r\n\r\n")
         }
         out.write(headers.toByteArray(Charsets.ISO_8859_1))
         out.flush()
     }
 
-    private fun writeSimpleResponse(out: OutputStream, code: Int, reason: String) {
-        val resp = "HTTP/1.1 $code $reason\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    private fun writeSimpleResponse(out: OutputStream, code: Int, reason: String, keepAlive: Boolean) {
+        val conn = if (keepAlive) "keep-alive" else "close"
+        val resp = "HTTP/1.1 $code $reason\r\nContent-Length: 0\r\nConnection: $conn\r\n\r\n"
         out.write(resp.toByteArray(Charsets.ISO_8859_1))
         out.flush()
     }
@@ -483,7 +635,7 @@ class LocalCachedAudioServer(
     private fun resolveExpectedMimeType(config: AppConfig, track: TrackEntity): String {
         if (config.serverMode == ServerMode.POWERFIN_PLUGIN) {
             when (config.preferredCodec.lowercase()) {
-                "opus" -> return "audio/ogg"
+                "opus" -> return "audio/mp4"
                 "aac" -> return "audio/mp4"
                 "mp3" -> return "audio/mpeg"
             }
@@ -491,9 +643,13 @@ class LocalCachedAudioServer(
         return track.mimeType.ifBlank { "audio/mpeg" }
     }
 
+    private fun shortTitle(track: TrackEntity): String =
+        track.title.ifBlank { track.id }.take(36)
+
     /**
      * Single background HTTP download shared across all concurrent/sequential Poweramp HTTP
-     * requests for the same track so Ogg/MP4 seeks never abort the 1x cache download.
+     * requests for the same track so seeks never abort the 1x cache download, with automatic
+     * upstream HTTP Range resume if the proxy/network drops mid-transfer.
      */
     private inner class ActivePhoneDownload(
         private val config: AppConfig,
@@ -518,6 +674,10 @@ class LocalCachedAudioServer(
 
         @Volatile
         var downloadedBytes: Long = 0L
+            private set
+
+        @Volatile
+        var resumeRetries: Int = 0
             private set
 
         @Volatile
@@ -627,102 +787,186 @@ class LocalCachedAudioServer(
         }
 
         fun runDownload() {
-            val request = api.buildAudioRequest(config, track, rangeHeader = null)
-            val call = api.httpClientFor(config).newCall(request)
-            activeCall = call
-
             var localPart: File? = null
             var committed = false
+            var upstreamMime = resolveExpectedMimeType(config, track)
+            var cachedCodec = "original"
+            var contentLen = -1L
+            var written = 0L
 
             try {
-                call.execute().use { resp ->
-                    if (!resp.isSuccessful) {
-                        errorHttpCode = resp.code
-                        errorMessage = resp.message
-                        markFailed()
-                        return
-                    }
-                    val body = resp.body ?: run {
-                        errorHttpCode = 502
-                        errorMessage = "Empty Upstream Body"
-                        markFailed()
-                        return
-                    }
+                // Phase 1: initial full upstream GET
+                val initialRequest = api.buildAudioRequest(config, track, rangeHeader = null)
+                val initialCall = api.httpClientFor(config).newCall(initialRequest)
+                activeCall = initialCall
 
-                    val upstreamMime = resp.header("Content-Type")
-                        ?.substringBefore(';')
-                        ?.trim()
-                        ?.takeIf { it.isNotBlank() }
-                        ?: resolveExpectedMimeType(config, track)
-                    val streamHeader = resp.header("X-Powerfin-Stream")
-                    val cachedCodec = TrackCacheManager.resolveCachedCodecTag(config, streamHeader)
-                    val contentLen = body.contentLength()
-
-                    localPart = cacheManager.createStreamingPartFile(config, track, upstreamMime)
-                    FileOutputStream(localPart!!).use { fileOut ->
-                        synchronized(lock) {
-                            resolvedMimeType = upstreamMime
-                            totalBytes = contentLen
-                            partFile = localPart
-                            readableFile = localPart
-                            headersReady = true
-                            lock.notifyAll()
+                try {
+                    initialCall.execute().use { resp ->
+                        if (!resp.isSuccessful) {
+                            errorHttpCode = resp.code
+                            errorMessage = resp.message
+                            markFailed()
+                            return
+                        }
+                        val body = resp.body ?: run {
+                            errorHttpCode = 502
+                            errorMessage = "Empty Upstream Body"
+                            markFailed()
+                            return
                         }
 
-                        val buf = ByteArray(STREAM_BUFFER_BYTES)
-                        val input = body.byteStream()
-                        var written = 0L
+                        upstreamMime = resp.header("Content-Type")
+                            ?.substringBefore(';')
+                            ?.trim()
+                            ?.takeIf { it.isNotBlank() }
+                            ?: resolveExpectedMimeType(config, track)
+                        val streamHeader = resp.header("X-Powerfin-Stream")
+                        cachedCodec = TrackCacheManager.resolveCachedCodecTag(config, streamHeader)
+                        contentLen = body.contentLength()
 
-                        while (!cancelled) {
-                            val n = input.read(buf)
-                            if (n == -1) break
-                            if (n == 0) continue
-                            fileOut.write(buf, 0, n)
-                            fileOut.flush()
-                            written += n.toLong()
+                        localPart = cacheManager.createStreamingPartFile(config, track, upstreamMime)
+                        FileOutputStream(localPart!!).use { fileOut ->
                             synchronized(lock) {
-                                downloadedBytes = written
+                                resolvedMimeType = upstreamMime
+                                totalBytes = contentLen
+                                partFile = localPart
+                                readableFile = localPart
+                                headersReady = true
                                 lock.notifyAll()
+                            }
+
+                            val buf = ByteArray(STREAM_BUFFER_BYTES)
+                            val input = body.byteStream()
+                            while (!cancelled) {
+                                val n = input.read(buf)
+                                if (n == -1) break
+                                if (n == 0) continue
+                                fileOut.write(buf, 0, n)
+                                fileOut.flush()
+                                written += n.toLong()
+                                synchronized(lock) {
+                                    downloadedBytes = written
+                                    lock.notifyAll()
+                                }
                             }
                         }
                     }
-
-                    if (cancelled) {
+                } catch (ex: IOException) {
+                    // If headers never arrived or nothing was written yet, fail immediately;
+                    // otherwise fall through to Range-resume retries below.
+                    if (!headersReady || localPart == null || contentLen <= 0L) {
+                        errorMessage = ex.message ?: "Upstream IO error"
                         markFailed()
                         return
                     }
+                }
 
-                    val finalSize = localPart?.length() ?: 0L
-                    val completeLenOk = finalSize > 0L && (contentLen < 0L || finalSize == contentLen)
-                    if (!completeLenOk) {
-                        markFailed()
-                        return
+                // Phase 2: automatic HTTP Range resume if proxy/network dropped short of Content-Length
+                if (localPart != null) {
+                    written = localPart!!.length()
+                    synchronized(lock) {
+                        downloadedBytes = written
+                        lock.notifyAll()
                     }
+                }
+                var attempt = 0
+                while (!cancelled && localPart != null && contentLen > 0L && written < contentLen && attempt < MAX_UPSTREAM_RESUME_RETRIES) {
+                    attempt++
+                    resumeRetries = attempt
+                    val resumeFrom = written
+                    try {
+                        Thread.sleep(RESUME_BACKOFF_BASE_MS * attempt)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                    if (cancelled) break
 
-                    val finalFile = cacheManager.commitStreamedAudioFile(
+                    val rangeReq = api.buildAudioRequest(
                         config = config,
                         track = track,
-                        partFile = localPart!!,
-                        upstreamMimeType = upstreamMime,
-                        cachedCodec = cachedCodec
+                        rangeHeader = "bytes=$resumeFrom-${contentLen - 1}"
                     )
-                    if (finalFile != null) {
-                        committed = true
-                        synchronized(lock) {
-                            totalBytes = finalFile.length()
-                            downloadedBytes = finalFile.length()
-                            committedFinalFile = finalFile
-                            readableFile = finalFile
-                            completed = true
-                            lock.notifyAll()
+                    val resumeCall = api.httpClientFor(config).newCall(rangeReq)
+                    activeCall = resumeCall
+                    try {
+                        resumeCall.execute().use { resp ->
+                            if (!resp.isSuccessful) continue
+                            val body = resp.body ?: continue
+                            val input = body.byteStream()
+
+                            if (resp.code == 200 && resumeFrom > 0L) {
+                                var toSkip = resumeFrom
+                                val skipBuf = ByteArray(16 * 1024)
+                                while (toSkip > 0L && !cancelled) {
+                                    val s = input.read(skipBuf, 0, minOf(skipBuf.size.toLong(), toSkip).toInt())
+                                    if (s <= 0) break
+                                    toSkip -= s.toLong()
+                                }
+                                if (toSkip > 0L) continue
+                            } else if (resp.code != 206) {
+                                continue
+                            }
+
+                            FileOutputStream(localPart!!, true).use { fileOut ->
+                                val buf = ByteArray(STREAM_BUFFER_BYTES)
+                                while (!cancelled && written < contentLen) {
+                                    val maxRead = minOf(buf.size.toLong(), contentLen - written).toInt()
+                                    val n = input.read(buf, 0, maxRead)
+                                    if (n == -1) break
+                                    if (n == 0) continue
+                                    fileOut.write(buf, 0, n)
+                                    fileOut.flush()
+                                    written += n.toLong()
+                                    synchronized(lock) {
+                                        downloadedBytes = written
+                                        lock.notifyAll()
+                                    }
+                                }
+                            }
                         }
-                    } else {
-                        synchronized(lock) {
-                            totalBytes = finalSize
-                            downloadedBytes = finalSize
-                            completed = true
-                            lock.notifyAll()
-                        }
+                    } catch (_: IOException) {
+                        // Continue to next retry attempt if remaining.
+                    }
+                }
+
+                if (cancelled) {
+                    markFailed()
+                    return
+                }
+
+                val finalSize = localPart?.length() ?: 0L
+                val completeLenOk = finalSize > 0L && (contentLen < 0L || finalSize == contentLen)
+                if (!completeLenOk) {
+                    traceStore?.append(
+                        "UPSTREAM_INCOMPLETE \"${shortTitle(track)}\" got=$finalSize/$contentLen retries=$resumeRetries"
+                    )
+                    markFailed()
+                    return
+                }
+
+                val finalFile = cacheManager.commitStreamedAudioFile(
+                    config = config,
+                    track = track,
+                    partFile = localPart!!,
+                    upstreamMimeType = upstreamMime,
+                    cachedCodec = cachedCodec
+                )
+                if (finalFile != null) {
+                    committed = true
+                    synchronized(lock) {
+                        totalBytes = finalFile.length()
+                        downloadedBytes = finalFile.length()
+                        committedFinalFile = finalFile
+                        readableFile = finalFile
+                        completed = true
+                        lock.notifyAll()
+                    }
+                } else {
+                    synchronized(lock) {
+                        totalBytes = finalSize
+                        downloadedBytes = finalSize
+                        completed = true
+                        lock.notifyAll()
                     }
                 }
             } catch (_: Exception) {
@@ -764,8 +1008,14 @@ class LocalCachedAudioServer(
     }
 
     companion object {
+        private const val DEFAULT_PREFERRED_PORT = 38471
+        private const val SOCKET_SEND_BUFFER_BYTES = 256 * 1024
         private const val STREAM_BUFFER_BYTES = 32 * 1024
         private const val MAX_CONCURRENT_DOWNLOADS = 3
+        private const val MAX_KEEPALIVE_REQUESTS = 32
+        private const val KEEPALIVE_IDLE_TIMEOUT_MS = 30_000
+        private const val MAX_UPSTREAM_RESUME_RETRIES = 3
+        private const val RESUME_BACKOFF_BASE_MS = 350L
         private const val HEADER_WAIT_TIMEOUT_MS = 35_000L
         private const val READ_WAIT_TIMEOUT_MS = 30_000L
         private const val COMPLETE_WAIT_TIMEOUT_MS = 45_000L
@@ -801,7 +1051,7 @@ class LocalCachedAudioServer(
             }
 
             if (start >= totalLen || start > end) return null
-            return ByteRange(start = start, end = end, isPartial = partial)
+            return ByteRange(start, end, partial)
         }
     }
 }

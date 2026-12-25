@@ -300,6 +300,26 @@ data class CoverCacheStats(
     val coverBytes: Long
 )
 
+data class RedundantCacheStats(
+    val redundantAudioFiles: Int = 0,
+    val redundantCoverFiles: Int = 0,
+    val staleTempFiles: Int = 0,
+    val redundantBytes: Long = 0L
+) {
+    val totalFiles: Int
+        get() = redundantAudioFiles + redundantCoverFiles + staleTempFiles
+}
+
+data class RedundantCleanupResult(
+    val removedAudioFiles: Int = 0,
+    val removedCoverFiles: Int = 0,
+    val removedTempFiles: Int = 0,
+    val freedBytes: Long = 0L
+) {
+    val totalRemoved: Int
+        get() = removedAudioFiles + removedCoverFiles + removedTempFiles
+}
+
 data class AlbumSummary(
     val albumId: String,
     val album: String,
@@ -375,6 +395,9 @@ data class AppConfig(
 
     // App management & update checking
     val useProxyForUpdates: Boolean = false,
+
+    // Poweramp display compatibility
+    val cleanTrackDisplayNames: Boolean = false,
 
     // Sync state (runtime)
     val lastSyncCursor: String = "",

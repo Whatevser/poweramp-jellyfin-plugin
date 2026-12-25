@@ -42,6 +42,9 @@ class LibrarySyncWorker(
                 db.upsertTracksPreservingCache(tracks, replaceAll, deletedIds)
             }
 
+            // Auto-clean cached audio/covers for tracks removed from Jellyfin
+            runCatching { TrackCacheManager(applicationContext).removeRedundantCacheFiles() }
+
             val updated = config.copy(
                 serverMode = if (outcome.usedPlugin) ServerMode.POWERFIN_PLUGIN else ServerMode.STANDARD_JELLYFIN,
                 pluginVersion = outcome.pluginDiagnostic?.pluginVersion ?: config.pluginVersion,

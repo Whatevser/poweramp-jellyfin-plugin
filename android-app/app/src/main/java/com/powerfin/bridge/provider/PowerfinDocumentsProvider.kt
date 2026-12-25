@@ -57,7 +57,7 @@ class PowerfinDocumentsProvider : DocumentsProvider() {
         val ctx = context ?: return false
         db = PowerfinDatabase.getInstance(ctx)
         cacheManager = TrackCacheManager(ctx)
-        localAudioServer = LocalCachedAudioServer(db, cacheManager, api)
+        localAudioServer = LocalCachedAudioServer(db, cacheManager, api, PlaybackTraceStore.forContext(ctx))
         return true
     }
 
@@ -132,13 +132,20 @@ class PowerfinDocumentsProvider : DocumentsProvider() {
                             projection.contains(PowerampTrackProviderConsts.COLUMN_TRACK_LYRICS) ||
                                 projection.contains(PowerampTrackProviderConsts.COLUMN_TRACK_LYRICS_SYNCED)
                             )
+                        val displayNameOverride = if (config.cleanTrackDisplayNames) {
+                            PowerfinCanonicalPaths.computeAlbumDisplayNames(
+                                tracks = db.getTracksInAlbum(track.albumId),
+                                cleanNames = true
+                            )[track.id]
+                        } else null
                         addTrackRow(
                             cursor = cursor,
                             cols = cols,
                             config = config,
                             docId = documentId,
                             track = track,
-                            includeLyrics = wantsLyrics
+                            includeLyrics = wantsLyrics,
+                            displayNameOverride = displayNameOverride
                         )
                     }
                 }
@@ -189,8 +196,21 @@ class PowerfinDocumentsProvider : DocumentsProvider() {
                 }
                 parentDocumentId.startsWith(PREFIX_ALBUM) -> {
                     val albumId = parentDocumentId.removePrefix(PREFIX_ALBUM)
-                    for (track in db.getTracksInAlbum(albumId)) {
-                        addTrackRow(cursor, cols, config, PREFIX_TRACK + track.id, track, includeLyrics = false)
+                    val albumTracks = db.getTracksInAlbum(albumId)
+                    val displayNames = PowerfinCanonicalPaths.computeAlbumDisplayNames(
+                        tracks = albumTracks,
+                        cleanNames = config.cleanTrackDisplayNames
+                    )
+                    for (track in albumTracks) {
+                        addTrackRow(
+                            cursor = cursor,
+                            cols = cols,
+                            config = config,
+                            docId = PREFIX_TRACK + track.id,
+                            track = track,
+                            includeLyrics = false,
+                            displayNameOverride = displayNames[track.id]
+                        )
                     }
                 }
             }
@@ -448,14 +468,18 @@ class PowerfinDocumentsProvider : DocumentsProvider() {
         config: AppConfig,
         docId: String,
         track: TrackEntity,
-        includeLyrics: Boolean
+        includeLyrics: Boolean,
+        displayNameOverride: String? = null
     ) {
         val extraPaFlags = if (track.hasLyrics || !track.lyrics.isNullOrBlank()) {
             PowerampTrackProviderConsts.FLAG_HAS_LYRICS
         } else 0
 
         val trackAlt = (track.discNumber.coerceAtLeast(1) * 1000) + track.trackNumber.coerceAtLeast(0)
-        val displayFileName = PowerfinCanonicalPaths.displayFileNameFor(track)
+        val displayFileName = displayNameOverride ?: PowerfinCanonicalPaths.displayFileNameFor(
+            track = track,
+            cleanNames = config.cleanTrackDisplayNames
+        )
 
         var resolvedLyrics: String? = null
         if (includeLyrics) {
@@ -581,10 +605,62 @@ internal object PowerfinCanonicalPaths {
         return if (cleanArtist.isNotBlank()) "$cleanAlbum — $cleanArtist" else cleanAlbum
     }
 
-    fun displayFileNameFor(track: TrackEntity): String {
+    private val LEADING_TRACK_NUM_REGEX = Regex("""^\s*\d{1,3}\s*[.\-_)]\s*""")
+    private val TRAILING_AUDIO_EXT_REGEX = Regex("""\.[a-zA-Z0-9]{2,5}$""")
+
+    fun displayFileNameFor(track: TrackEntity): String =
+        displayFileNameFor(track, cleanNames = false)
+
+    fun displayFileNameFor(track: TrackEntity, cleanNames: Boolean): String {
+        if (cleanNames) {
+            return cleanDisplayNameBaseFor(track)
+        }
         val ext = track.container.ifBlank { "mp3" }
         val fallback = "${track.trackNumber.toString().padStart(2, '0')} - ${track.title}.$ext"
         return sanitizeFolderSegment(track.fileName.ifBlank { fallback }, "${track.id}.$ext")
+    }
+
+    /**
+     * Clean filename without leading track numbers ("01. ") or file extensions (".mp3"),
+     * using Jellyfin's parsed track title (with stripped filename fallback) so Poweramp's
+     * filename-fallback bug still renders readable song titles.
+     */
+    fun cleanDisplayNameBaseFor(track: TrackEntity): String {
+        val fromTitle = sanitizeFolderSegment(track.title, "")
+        if (fromTitle.isNotBlank()) return fromTitle
+
+        val strippedFile = track.fileName
+            .trim()
+            .replace(TRAILING_AUDIO_EXT_REGEX, "")
+            .replace(LEADING_TRACK_NUM_REGEX, "")
+            .trim()
+        return sanitizeFolderSegment(strippedFile, track.id)
+    }
+
+    /**
+     * Computes deterministic, collision-free `COLUMN_DISPLAY_NAME` values across all tracks
+     * in an album folder. When [cleanNames] is enabled, duplicate clean titles in the same
+     * album receive a minimal suffix (` (2)`, ` (3)`) so Poweramp's `(folder_id, name)` index
+     * never collides.
+     */
+    fun computeAlbumDisplayNames(tracks: List<TrackEntity>, cleanNames: Boolean): Map<String, String> {
+        val result = HashMap<String, String>(tracks.size)
+        if (!cleanNames) {
+            for (track in tracks) {
+                result[track.id] = displayFileNameFor(track, cleanNames = false)
+            }
+            return result
+        }
+
+        val seenCounts = HashMap<String, Int>(tracks.size)
+        for (track in tracks) {
+            val base = cleanDisplayNameBaseFor(track)
+            val key = base.lowercase()
+            val count = (seenCounts[key] ?: 0) + 1
+            seenCounts[key] = count
+            result[track.id] = if (count == 1) base else "$base ($count)"
+        }
+        return result
     }
 
     /**

@@ -81,6 +81,7 @@ class SettingsSchemaTest {
             reverseProxyHeaderName = "CF-Access-Client-Id",
             reverseProxyHeaderValue = "cf-secret-token",
             useProxyForUpdates = true,
+            cleanTrackDisplayNames = true,
             lastSyncCursor = "2026-12-18T00:00:00Z",
             lastSyncEpochMs = 1766016000000L
         )
