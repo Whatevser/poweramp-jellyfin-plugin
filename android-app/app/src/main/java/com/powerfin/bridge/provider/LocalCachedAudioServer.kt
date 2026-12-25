@@ -890,8 +890,8 @@ class LocalCachedAudioServer(
                     activeCall = resumeCall
                     try {
                         resumeCall.execute().use { resp ->
-                            if (!resp.isSuccessful) continue
-                            val body = resp.body ?: continue
+                            if (!resp.isSuccessful) return@use
+                            val body = resp.body ?: return@use
                             val input = body.byteStream()
 
                             if (resp.code == 200 && resumeFrom > 0L) {
@@ -902,9 +902,9 @@ class LocalCachedAudioServer(
                                     if (s <= 0) break
                                     toSkip -= s.toLong()
                                 }
-                                if (toSkip > 0L) continue
+                                if (toSkip > 0L) return@use
                             } else if (resp.code != 206) {
-                                continue
+                                return@use
                             }
 
                             FileOutputStream(localPart!!, true).use { fileOut ->
