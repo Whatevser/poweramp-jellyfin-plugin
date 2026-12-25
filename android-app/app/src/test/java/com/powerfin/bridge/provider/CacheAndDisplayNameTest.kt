@@ -92,17 +92,20 @@ class CacheAndDisplayNameTest {
                 setLastModified(nowMs - 20L * 60L * 1000L)
             }
 
-            // Active album cover + orphan album cover + orphan track cover
+            // Active album cover + orphan album cover + orphan track cover + duplicate track cover + corrupt 0-byte cover
             val activeCover = File(coverDir, "alb1.jpg").apply { writeBytes(ByteArray(250)) }
             val orphanAlbumCover = File(coverDir, "alb_deleted.jpg").apply { writeBytes(ByteArray(350)) }
             val orphanTrackCover = File(coverDir, "track_deleted99.jpg").apply { writeBytes(ByteArray(150)) }
+            val duplicateTrackCover = File(coverDir, "track_track1.jpg").apply { writeBytes(ByteArray(220)) }
+            val emptyCorruptCover = File(coverDir, "alb2.jpg").apply { writeBytes(ByteArray(0)) }
 
             val scan = TrackCacheManager.findRedundantFiles(
                 audioDir = audioDir,
                 coverDir = coverDir,
                 validTrackIds = setOf("track1", "track2"),
-                validAlbumIds = setOf("alb1"),
+                validAlbumIds = setOf("alb1", "alb2"),
                 activeCachedPaths = setOf(activeAudio.absolutePath),
+                trackToAlbumMap = mapOf("track1" to "alb1", "track2" to "alb2"),
                 nowMs = nowMs
             )
 
@@ -111,14 +114,17 @@ class CacheAndDisplayNameTest {
             assertFalse(audioNames.contains(activeAudio.name))
 
             val coverNames = scan.coverFiles.map { it.name }.toSet()
-            assertEquals(setOf(orphanAlbumCover.name, orphanTrackCover.name), coverNames)
+            assertEquals(
+                setOf(orphanAlbumCover.name, orphanTrackCover.name, duplicateTrackCover.name, emptyCorruptCover.name),
+                coverNames
+            )
             assertFalse(coverNames.contains(activeCover.name))
 
             val tempNames = scan.tempFiles.map { it.name }.toSet()
             assertEquals(setOf(stalePart.name), tempNames)
             assertFalse(tempNames.contains(freshPart.name))
 
-            assertEquals(2000L + 3000L + 400L + 350L + 150L, scan.totalBytes)
+            assertEquals(2000L + 3000L + 400L + 350L + 150L + 220L, scan.totalBytes)
         } finally {
             tmpRoot.deleteRecursively()
         }

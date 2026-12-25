@@ -510,6 +510,19 @@ class PowerfinDatabase private constructor(context: Context) :
         return ids
     }
 
+    fun getTrackToAlbumMap(): Map<String, String> {
+        val map = HashMap<String, String>()
+        readableDatabase.rawQuery("SELECT id, album_id FROM tracks", null).use { c ->
+            while (c.moveToNext()) {
+                val albumId = c.getString(1).orEmpty()
+                if (albumId.isNotBlank()) {
+                    map[c.getString(0)] = albumId
+                }
+            }
+        }
+        return map
+    }
+
     fun getActiveCachedPaths(): Set<String> {
         val paths = HashSet<String>()
         readableDatabase.rawQuery(

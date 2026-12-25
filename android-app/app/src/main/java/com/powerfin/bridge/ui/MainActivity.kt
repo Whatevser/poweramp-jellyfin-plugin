@@ -401,13 +401,16 @@ private fun PowerfinScreen() {
                         notifyProviderChanged(forceRescan = true, cause = "redundant_cache_cleaned")
                     }
                     if (cleaned.totalRemoved > 0) {
-                        showNotice(
-                            "Removed ${cleaned.totalRemoved} redundant file(s) (${formatBytes(cleaned.freedBytes)} freed)."
-                        )
+                        val parts = buildList {
+                            if (cleaned.removedAudioFiles > 0) add("${cleaned.removedAudioFiles} audio")
+                            if (cleaned.removedCoverFiles > 0) add("${cleaned.removedCoverFiles} album art")
+                            if (cleaned.removedTempFiles > 0) add("${cleaned.removedTempFiles} temp")
+                        }.joinToString(", ")
+                        showNotice("Removed $parts (${formatBytes(cleaned.freedBytes)} freed).")
                     } else if (removedFromCatalog > 0) {
                         showNotice("Removed $removedFromCatalog deleted track(s) from catalog; no redundant cached files found.")
                     } else {
-                        showNotice("No redundant cached files found — everything matches Jellyfin.")
+                        showNotice("No redundant audio or album art found — everything matches Jellyfin.")
                     }
                 },
                 onFailure = { err ->
@@ -1998,50 +2001,7 @@ private fun PowerfinScreen() {
                             }
                         }
 
-                        // Row 2: Lookahead picker button
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "Lookahead",
-                                style = MaterialTheme.typography.bodyMedium,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Box {
-                                val lookaheadText = when (config.precacheNextCount) {
-                                    0 -> "Off"
-                                    1 -> "1 track"
-                                    else -> "${config.precacheNextCount} tracks"
-                                }
-                                OutlinedButton(
-                                    onClick = { showLookaheadMenu = true },
-                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
-                                ) {
-                                    Text("$lookaheadText ▾", maxLines = 1, softWrap = false)
-                                }
-                                DropdownMenu(
-                                    expanded = showLookaheadMenu,
-                                    onDismissRequest = { showLookaheadMenu = false }
-                                ) {
-                                    listOf(0 to "Off", 1 to "1 track", 2 to "2 tracks", 3 to "3 tracks", 5 to "5 tracks").forEach { (count, label) ->
-                                        DropdownMenuItem(
-                                            text = { Text(label) },
-                                            onClick = {
-                                                showLookaheadMenu = false
-                                                if (config.precacheNextCount != count) {
-                                                    db.saveConfig(config.copy(precacheNextCount = count))
-                                                    refreshState()
-                                                }
-                                            }
-                                        )
-                                    }
-                                }
-                            }
-                        }
-
-                        // Row 3: Two vertical columns — Codec | Bitrate
+                        // Row 2: Three compact columns on one line — Lookahead | Codec | Bitrate
                         val transcodingAvailable = config.isConfigured &&
                             config.serverMode == ServerMode.POWERFIN_PLUGIN &&
                             (pluginDiag.state != PluginHealthState.HEALTHY || pluginDiag.transcodeCacheEnabled)
@@ -2053,11 +2013,51 @@ private fun PowerfinScreen() {
                             "mp3" -> "MP3"
                             else -> "Original"
                         }
+                        val lookaheadShort = if (config.precacheNextCount == 0) "Off" else "${config.precacheNextCount}"
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = "Lookahead",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Box(modifier = Modifier.fillMaxWidth()) {
+                                    OutlinedButton(
+                                        onClick = { showLookaheadMenu = true },
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text("$lookaheadShort ▾", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                                    }
+                                    DropdownMenu(
+                                        expanded = showLookaheadMenu,
+                                        onDismissRequest = { showLookaheadMenu = false }
+                                    ) {
+                                        listOf(0 to "Off", 1 to "1 track", 2 to "2 tracks", 3 to "3 tracks", 5 to "5 tracks").forEach { (count, label) ->
+                                            DropdownMenuItem(
+                                                text = { Text(label) },
+                                                onClick = {
+                                                    showLookaheadMenu = false
+                                                    if (config.precacheNextCount != count) {
+                                                        db.saveConfig(config.copy(precacheNextCount = count))
+                                                        refreshState()
+                                                    }
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
                             Column(
                                 modifier = Modifier.weight(1f),
                                 verticalArrangement = Arrangement.spacedBy(4.dp)
@@ -2065,15 +2065,17 @@ private fun PowerfinScreen() {
                                 Text(
                                     text = "Codec",
                                     style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                                 Box(modifier = Modifier.fillMaxWidth()) {
                                     OutlinedButton(
                                         onClick = { showCodecMenu = true },
-                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
-                                        Text("$codecLabel ▾", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text("$codecLabel ▾", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                                     }
                                     DropdownMenu(
                                         expanded = showCodecMenu,
@@ -2105,18 +2107,21 @@ private fun PowerfinScreen() {
                                 Text(
                                     text = "Bitrate",
                                     style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                                 Box(modifier = Modifier.fillMaxWidth()) {
                                     OutlinedButton(
                                         enabled = bitrateEditable,
                                         onClick = { showBitrateMenu = true },
-                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
                                         Text(
-                                            text = if (bitrateEditable) "${config.preferredBitrateKbps}k ▾" else "Source",
+                                            text = if (bitrateEditable) "${config.preferredBitrateKbps}k ▾" else "—",
                                             maxLines = 1,
+                                            softWrap = false,
                                             overflow = TextOverflow.Ellipsis
                                         )
                                     }

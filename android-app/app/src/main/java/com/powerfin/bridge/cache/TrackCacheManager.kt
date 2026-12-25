@@ -230,13 +230,17 @@ class TrackCacheManager(private val context: Context) {
     }
 
     fun getCoverCacheStats(): CoverCacheStats {
-        val totalAlbums = db.getStats().totalAlbums
-        val files = coverCacheDir.listFiles { f -> f.isFile && f.name.endsWith(".jpg") && f.length() > 0L }
+        val validAlbumIds = db.getAllAlbumIds()
+        val totalAlbums = validAlbumIds.size
+        val files = coverCacheDir.listFiles { f -> f.isFile && f.name.endsWith(".jpg", ignoreCase = true) && f.length() > 0L }
             ?: emptyArray()
-        val albumCoverCount = files.count { !it.name.startsWith("track_") }
+        val activeAlbumCovers = files.count { f ->
+            val stem = f.name.substringBeforeLast('.')
+            !stem.startsWith("track_") && stem in validAlbumIds
+        }
         val totalBytes = files.sumOf { it.length() }
         return CoverCacheStats(
-            cachedCovers = albumCoverCount.coerceAtMost(totalAlbums.coerceAtLeast(albumCoverCount)),
+            cachedCovers = activeAlbumCovers.coerceAtMost(totalAlbums),
             totalAlbums = totalAlbums,
             coverBytes = totalBytes
         )
@@ -451,7 +455,8 @@ class TrackCacheManager(private val context: Context) {
             coverDir = coverCacheDir,
             validTrackIds = db.getAllTrackIds(),
             validAlbumIds = db.getAllAlbumIds(),
-            activeCachedPaths = db.getActiveCachedPaths()
+            activeCachedPaths = db.getActiveCachedPaths(),
+            trackToAlbumMap = db.getTrackToAlbumMap()
         )
         return RedundantCacheStats(
             redundantAudioFiles = report.audioFiles.size,
@@ -462,8 +467,8 @@ class TrackCacheManager(private val context: Context) {
     }
 
     /**
-     * Deletes all orphaned cached audio files (tracks removed from Jellyfin), orphaned album covers,
-     * duplicate stale extensions, and abandoned `.dl`/`.part` temp files.
+     * Deletes all orphaned cached audio files (tracks removed from Jellyfin), orphaned/duplicate/corrupt
+     * album art files, duplicate stale audio extensions, and abandoned `.dl`/`.part` temp files.
      */
     fun removeRedundantCacheFiles(): RedundantCleanupResult {
         val report = findRedundantFiles(
@@ -471,7 +476,8 @@ class TrackCacheManager(private val context: Context) {
             coverDir = coverCacheDir,
             validTrackIds = db.getAllTrackIds(),
             validAlbumIds = db.getAllAlbumIds(),
-            activeCachedPaths = db.getActiveCachedPaths()
+            activeCachedPaths = db.getActiveCachedPaths(),
+            trackToAlbumMap = db.getTrackToAlbumMap()
         )
         var removedAudio = 0
         var removedCovers = 0
@@ -605,6 +611,7 @@ class TrackCacheManager(private val context: Context) {
             validTrackIds: Set<String>,
             validAlbumIds: Set<String>,
             activeCachedPaths: Set<String>,
+            trackToAlbumMap: Map<String, String> = emptyMap(),
             nowMs: Long = System.currentTimeMillis()
         ): RedundantFilesScan {
             val orphanAudio = ArrayList<File>()
@@ -641,7 +648,15 @@ class TrackCacheManager(private val context: Context) {
                 }
             }
 
-            coverDir.listFiles()?.filter { it.isFile }?.forEach { file ->
+            val coverFiles = coverDir.listFiles()?.filter { it.isFile }.orEmpty()
+            val activeAlbumCoverIds = coverFiles.mapNotNullTo(HashSet()) { file ->
+                val name = file.name
+                if (!name.endsWith(".jpg", ignoreCase = true) || file.length() <= 0L) return@mapNotNullTo null
+                val stem = name.substringBeforeLast('.')
+                if (!stem.startsWith("track_") && stem in validAlbumIds) stem else null
+            }
+
+            coverFiles.forEach { file ->
                 val name = file.name
                 if (name.endsWith(".tmp", ignoreCase = true)) {
                     val ageMs = (nowMs - file.lastModified()).coerceAtLeast(0L)
@@ -651,16 +666,25 @@ class TrackCacheManager(private val context: Context) {
                     }
                     return@forEach
                 }
-                if (!name.endsWith(".jpg", ignoreCase = true)) return@forEach
+                if (!name.endsWith(".jpg", ignoreCase = true) || file.length() <= 0L) {
+                    orphanCovers.add(file)
+                    totalBytes += file.length()
+                    return@forEach
+                }
 
-                val stem = name.removeSuffix(".jpg")
-                val orphan = if (stem.startsWith("track_")) {
+                val stem = name.substringBeforeLast('.')
+                val redundant = if (stem.startsWith("track_")) {
                     val trackId = stem.removePrefix("track_")
-                    trackId.isBlank() || trackId !in validTrackIds
+                    val trackMissing = trackId.isBlank() || trackId !in validTrackIds
+                    // If the parent album already has an active deduplicated `<albumId>.jpg`,
+                    // `track_<trackId>.jpg` is never read and is pure duplicate album art.
+                    val duplicatedByAlbumCover = !trackMissing &&
+                        (trackToAlbumMap[trackId]?.let { it in activeAlbumCoverIds } == true)
+                    trackMissing || duplicatedByAlbumCover
                 } else {
                     stem.isBlank() || stem !in validAlbumIds
                 }
-                if (orphan) {
+                if (redundant) {
                     orphanCovers.add(file)
                     totalBytes += file.length()
                 }
