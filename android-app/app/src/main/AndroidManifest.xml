@@ -5,6 +5,8 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
 
     <queries>
         <package android:name="com.maxmpz.audioplayer" />
@@ -54,6 +56,17 @@
                 android:name="com.maxmpz.PowerampTrackProvider"
                 android:value="true" />
         </provider>
+
+        <!--
+            Strictly on-demand silent Foreground Service inside :provider.
+            Runs ONLY while Poweramp is actively playing/streaming a Powerfin track so Android 14+
+            Cached Apps Freezer cannot freeze :provider or destroy 127.0.0.1 loopback TCP sockets.
+        -->
+        <service
+            android:name=".provider.PlaybackBridgeService"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback"
+            android:process=":provider" />
 
         <!-- Receives Poweramp track change events for next-track pre-caching and scrobbling -->
         <receiver

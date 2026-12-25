@@ -545,8 +545,8 @@ class TrackCacheManager(private val context: Context) {
                     partFile.delete()
                 }
                 db.markTrackCached(track.id, finalFile.absolutePath, finalFile.length(), cachedCodec)
-                enforceCacheCapIfEnabled(db.loadConfig())
                 backgroundExecutor.execute {
+                    runCatching { enforceCacheCapIfEnabled(db.loadConfig()) }
                     runCatching { getCoverFileForTrack(config, track, allowNetwork = true) }
                     if (track.hasLyrics && track.lyrics.isNullOrBlank()) {
                         runCatching {

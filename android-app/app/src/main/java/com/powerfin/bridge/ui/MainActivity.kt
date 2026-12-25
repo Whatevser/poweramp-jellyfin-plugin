@@ -1088,7 +1088,7 @@ private fun PowerfinScreen() {
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Text(
-                        text = "Shows recent loopback HTTP transfers, upstream Range resume retries, and :provider PID restarts. If a track skips early, check whether PID changed or outcome is TRUNCATED.",
+                        text = "Newest events appear at the top. Captures GET_URL, every loopback HTTP request/range/error, FGS anti-freeze status, upstream Range retries, and :provider PID restarts.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1101,7 +1101,7 @@ private fun PowerfinScreen() {
                             text = if (playbackTraceLines.isEmpty()) {
                                 "No playback events recorded yet. Play a track in Poweramp first."
                             } else {
-                                playbackTraceLines.joinToString("\n")
+                                playbackTraceLines.asReversed().joinToString("\n")
                             },
                             style = MaterialTheme.typography.labelSmall,
                             fontFamily = FontFamily.Monospace,

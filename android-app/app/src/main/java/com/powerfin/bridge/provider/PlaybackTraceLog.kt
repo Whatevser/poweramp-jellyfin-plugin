@@ -24,7 +24,7 @@ class PlaybackTraceStore(
         synchronized(lock) {
             runCatching {
                 traceFile.parentFile?.mkdirs()
-                val ts = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+                val ts = SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date())
                 val pid = pidProvider()
                 val sanitized = event.replace('\n', ' ').replace('\r', ' ').trim()
                 val line = "$ts [pid=$pid] $sanitized\n"
@@ -58,7 +58,7 @@ class PlaybackTraceStore(
     }
 
     private fun trimIfNeededLocked() {
-        if (!traceFile.exists() || traceFile.length() < 12 * 1024L) return
+        if (!traceFile.exists() || traceFile.length() < 24 * 1024L) return
         val lines = traceFile.readLines(Charsets.UTF_8).filter { it.isNotBlank() }
         if (lines.size <= maxEntries) return
         val trimmed = lines.takeLast(maxEntries).joinToString("\n", postfix = "\n")
@@ -71,7 +71,7 @@ class PlaybackTraceStore(
     }
 
     companion object {
-        const val DEFAULT_MAX_ENTRIES = 50
+        const val DEFAULT_MAX_ENTRIES = 120
         private const val TRACE_FILE_NAME = "playback_trace.log"
 
         fun forContext(context: Context): PlaybackTraceStore =

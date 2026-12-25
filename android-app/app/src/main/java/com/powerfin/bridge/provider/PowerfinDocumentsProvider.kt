@@ -44,6 +44,7 @@ class PowerfinDocumentsProvider : DocumentsProvider() {
 
     private lateinit var db: PowerfinDatabase
     private lateinit var cacheManager: TrackCacheManager
+    private lateinit var traceStore: PlaybackTraceStore
     private lateinit var localAudioServer: LocalCachedAudioServer
     private val api = JellyfinApiClient()
     private val appUpdatedMs: Long by lazy {
@@ -55,9 +56,26 @@ class PowerfinDocumentsProvider : DocumentsProvider() {
 
     override fun onCreate(): Boolean {
         val ctx = context ?: return false
-        db = PowerfinDatabase.getInstance(ctx)
-        cacheManager = TrackCacheManager(ctx)
-        localAudioServer = LocalCachedAudioServer(db, cacheManager, api, PlaybackTraceStore.forContext(ctx))
+        val appCtx = ctx.applicationContext
+        db = PowerfinDatabase.getInstance(appCtx)
+        cacheManager = TrackCacheManager(appCtx)
+        traceStore = PlaybackTraceStore.forContext(appCtx)
+        localAudioServer = LocalCachedAudioServer(
+            db = db,
+            cacheManager = cacheManager,
+            api = api,
+            traceStore = traceStore,
+            bridgeLifecycle = object : PlaybackBridgeLifecycle {
+                override fun onTransferStarted(trackTitle: String, trackDurationMs: Long) {
+                    PlaybackBridgeService.onTransferStarted(appCtx, trackTitle, trackDurationMs, traceStore)
+                }
+
+                override fun onTransferFinished() {
+                    PlaybackBridgeService.onTransferFinished()
+                }
+            },
+            batteryUnrestrictedProvider = { PlaybackBridgeService.isBatteryOptimizationIgnored(appCtx) }
+        )
         return true
     }
 
@@ -251,10 +269,13 @@ class PowerfinDocumentsProvider : DocumentsProvider() {
         val track = db.getTrackById(trackId)
             ?: throw FileNotFoundException("Track not found in Powerfin catalog: $trackId")
 
+        val isCached = cacheManager.getCachedAudioFile(track) != null
+        traceStore.append("OPEN_FD \"${track.title.ifBlank { track.id }.take(36)}\" cached=$isCached")
         return try {
             cacheManager.openTrackFdFallback(track)
         } catch (ex: Throwable) {
             Log.w(TAG, "openDocument($documentId) failed: ${ex.message}")
+            traceStore.append("OPEN_FD_ERR \"${track.title.ifBlank { track.id }.take(36)}\" ${ex.message ?: "error"}")
             throw FileNotFoundException("Unable to open track $trackId: ${ex.message}")
         }
     }
@@ -344,16 +365,30 @@ class PowerfinDocumentsProvider : DocumentsProvider() {
     }
 
     private fun handleGetUrl(arg: String?, extras: Bundle?): Bundle? {
-        val docId = extractDocumentId(arg) ?: extras?.getString(Document.COLUMN_DOCUMENT_ID) ?: return null
+        val docId = extractDocumentId(arg) ?: extras?.getString(Document.COLUMN_DOCUMENT_ID)
+        if (docId.isNullOrBlank()) {
+            traceStore.append("GET_URL_NULL reason=missing_docId arg=\"${arg?.take(48).orEmpty()}\"")
+            return null
+        }
         if (!docId.startsWith(PREFIX_TRACK)) return null
 
         val trackId = docId.removePrefix(PREFIX_TRACK)
-        val track = db.getTrackById(trackId) ?: return null
+        val track = db.getTrackById(trackId)
+        if (track == null) {
+            traceStore.append("GET_URL_NULL reason=track_not_found id=\"${trackId.take(36)}\"")
+            return null
+        }
+
+        val title = track.title.ifBlank { track.id }.take(36)
+        val durSec = (track.durationMs / 1000L).coerceAtLeast(0L)
 
         // Offline-first! If cached on disk, serve over loopback 127.0.0.1 so playback works 100% offline.
-        if (cacheManager.getCachedAudioFile(track) != null) {
+        val cachedFile = cacheManager.getCachedAudioFile(track)
+        if (cachedFile != null) {
             db.touchTrackAccess(track.id)
+            context?.let { PlaybackBridgeService.acquireTrackLease(it, title, track.durationMs, traceStore) }
             val localUrl = localAudioServer.buildTrackUrl(track.id)
+            traceStore.append("GET_URL \"$title\" cached=true bytes=${cachedFile.length()} dur=${durSec}s")
             return Bundle().apply {
                 putString(PowerampTrackProviderConsts.COLUMN_URL, localUrl)
                 putString(PowerampTrackProviderConsts.COLUMN_HTTP_METHOD, "GET")
@@ -361,15 +396,21 @@ class PowerfinDocumentsProvider : DocumentsProvider() {
         }
 
         if (!cacheManager.isNetworkAvailable()) {
+            traceStore.append("GET_URL_NULL \"$title\" reason=offline")
             return null
         }
 
         val config = db.loadConfig()
-        if (!config.isConfigured) return null
+        if (!config.isConfigured) {
+            traceStore.append("GET_URL_NULL \"$title\" reason=not_configured")
+            return null
+        }
 
         // Route uncached streaming through the local 127.0.0.1 bridge so Forward/Reverse Proxy auth,
         // live chunked transcodes, connection pooling, and single-pass offline caching all work together.
+        context?.let { PlaybackBridgeService.acquireTrackLease(it, title, track.durationMs, traceStore) }
         val localUrl = localAudioServer.buildTrackUrl(track.id)
+        traceStore.append("GET_URL \"$title\" cached=false dur=${durSec}s")
         return Bundle().apply {
             putString(PowerampTrackProviderConsts.COLUMN_URL, localUrl)
             putString(PowerampTrackProviderConsts.COLUMN_HTTP_METHOD, "GET")
